@@ -1,0 +1,36 @@
+# GPU inference image.
+#
+# Build: docker build -f Dockerfile.gpu -t cv-inference-gpu .
+# Run:   docker run --gpus all -p 8080:8080 cv-inference-gpu
+#
+# The base image ships CUDA-enabled torch + torchvision, so we install the
+# remaining requirements *excluding* torch/torchvision — reinstalling them
+# from PyPI would replace the CUDA build with a CPU one.
+
+FROM pytorch/pytorch:2.4.1-cuda12.1-cudnn9-runtime
+
+WORKDIR /app
+
+# Optional: system geospatial libs (uncomment if your model consumes
+# GeoTIFF / satellite imagery via rasterio or GDAL).
+# RUN apt-get update && apt-get install -y --no-install-recommends \
+#     gdal-bin \
+#     libgdal-dev \
+#     && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+RUN grep -vE '^(torch|torchvision)([=<>]|$)' requirements.txt > /tmp/requirements-gpu.txt \
+    && pip install --no-cache-dir -r /tmp/requirements-gpu.txt
+
+COPY app/ ./app/
+
+RUN useradd --create-home --uid 1000 appuser \
+    && mkdir -p /home/appuser/.cache \
+    && chown -R appuser:appuser /app /home/appuser
+USER appuser
+ENV HOME=/home/appuser
+
+ENV PYTHONUNBUFFERED=1
+EXPOSE 8080
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
