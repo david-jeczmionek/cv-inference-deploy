@@ -35,6 +35,7 @@ x86 is the default; Graviton needs an arm64 image and `runtimePlatform`).
   "networkMode": "awsvpc",
   "cpu": "1024",
   "memory": "4096",
+  "executionRoleArn": "arn:aws:iam::123456789012:role/ecsTaskExecutionRole",
   "containerDefinitions": [
     {
       "name": "api",
@@ -69,6 +70,11 @@ x86 is the default; Graviton needs an arm64 image and `runtimePlatform`).
 }
 ```
 
+The execution role is what lets Fargate pull from ECR, write to CloudWatch
+Logs (`awslogs`) and resolve `secrets`: attach the managed
+`AmazonECSTaskExecutionRolePolicy` and allow `secretsmanager:GetSecretValue`
+on the API-key secret.
+
 Sizing: 1 vCPU / 4 GB is a workable floor for DeepLabV3-ResNet50 on CPU;
 Fargate couples CPU and memory tiers, so going to 2 vCPU also buys you lower
 latency.
@@ -77,13 +83,19 @@ latency.
 
 - Create an ECS service from the task definition with `desiredCount >= 1`.
 - Put it behind an ALB target group (target type `ip`, port 8080).
-- **Point the ALB health check at `/healthz`, not `/readyz`.** The model loads
-  lazily; a readiness-based health check would mark fresh tasks unhealthy and
-  the service would flap. If you want traffic held until the model is warm,
-  set `WARM_START=true` and use `/readyz` with a generous
-  `healthCheckGracePeriodSeconds` instead.
+- **Point the ALB health check at `/healthz`, not `/readyz`, in the default
+  lazy mode.** The model loads on the first `/predict`, and an unhealthy
+  target never receives that request, so a `/readyz` health check would keep
+  fresh tasks unhealthy and ECS would keep replacing them. If you want
+  traffic held until the model is warm, set `WARM_START=true` (the model then
+  loads in a background thread at startup) and point the ALB health check at
+  `/readyz`, with a `healthCheckGracePeriodSeconds` that covers the torch
+  import, the ~160 MB weight download and the model build. A failed warm load
+  keeps `/readyz` at 503, so ECS replaces that task after the grace period.
 - Container-level health checks plus ALB checks are complementary: the former
-  restarts wedged containers, the latter gates traffic.
+  restarts wedged containers, the latter gates traffic. Keep the container
+  health check on `/healthz`; it answers a few seconds after start (the torch
+  import) in both modes, which the `startPeriod` above covers.
 
 ## Notes
 
@@ -94,7 +106,14 @@ latency.
 - **GPU**: Fargate has no GPUs. For GPU inference on AWS use ECS on EC2 with
   a `g5`/`g6` instance type and the `Dockerfile.gpu` image, or SageMaker
   real-time endpoints if you want managed autoscaling per model.
-- **Cold starts**: Fargate task launch (image pull + boot) commonly takes
-  30–60 s for images of this size; keep at least one task running for
-  latency-sensitive workloads and rely on lazy loading only for the model
-  itself.
+- **Rate limits**: the limits key on the client IP. Behind the ALB, uvicorn
+  sees the load balancer's address unless it trusts `X-Forwarded-For`, so all
+  clients share one bucket per task. ALB node addresses change, and uvicorn
+  0.24 accepts exact IPs or `*`, so the practical setting is
+  `FORWARDED_ALLOW_IPS=*` with the task's security group admitting only the
+  ALB. With `*` uvicorn uses the first `X-Forwarded-For` entry, which clients
+  can set, so put hard limits in AWS WAF (rate-based rules) if you need them.
+- **Cold starts**: Fargate task launch includes pulling the image, which is
+  several GB here (see the README on CUDA wheels); measure launch time in
+  your account. Keep at least one task running for latency-sensitive
+  workloads and rely on lazy loading only for the model itself.

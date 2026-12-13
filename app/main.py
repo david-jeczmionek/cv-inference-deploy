@@ -1,24 +1,31 @@
-"""FastAPI application: health/readiness probes, authenticated + rate-limited
-image segmentation endpoint, graceful degradation when optional capabilities
-are missing.
+"""FastAPI application: health/readiness probes, an authenticated and
+rate-limited segmentation endpoint, and a clear 503 when the model stack is
+missing.
 
 Design notes
 ------------
-- Graceful degradation: heavy/optional imports are wrapped in try/except and
-  gated behind *_AVAILABLE flags. The app always starts; endpoints that need
-  a missing capability return 503 with an actionable message instead of the
-  whole service crash-looping.
-- Liveness vs readiness split: /healthz says "process is up" (always 200),
-  /readyz says "model is loaded, send traffic" (503 until then). Point your
-  platform's startup/liveness probe at /healthz and readiness probe at
-  /readyz so lazy model loading doesn't get the container killed.
+- Missing torch: the model module is imported in a try/except behind
+  TORCH_AVAILABLE. If torch/torchvision cannot be imported (ImportError, or
+  OSError when a native library fails to load), the app still starts and the
+  model endpoints return 503 with the import error instead of the service
+  crash-looping. Configuration errors (e.g. MAX_IMAGE_SIDE=abc) are not
+  caught: they stop startup with a clear message.
+- Liveness vs readiness: /healthz says "process is up" (always 200),
+  /readyz says "model is in memory" (503 until then). Point startup and
+  liveness probes at /healthz. Gate traffic on /readyz only with
+  WARM_START=true: in the default lazy mode the model loads on the first
+  /predict, so an instance held out of rotation until /readyz is 200 would
+  never receive that request. In lazy mode /readyz is a monitoring signal.
 - API key auth with dev passthrough: when API_KEY is unset, auth is
-  disabled (local development); when set, X-API-Key must match.
-- CORS allowlist from the environment, never "*".
+  disabled (local development, logged as a warning at startup); when set,
+  X-API-Key must match.
+- CORS allowlist from ALLOWED_ORIGINS; defaults to localhost dev ports, not
+  "*".
 """
 
 import logging
 import os
+import secrets
 import time
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -27,10 +34,14 @@ from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Uploa
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader
+from limits import parse_many
+from PIL import Image, UnidentifiedImageError
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
+from app import __version__
+from app.config import env_int, env_list
 from app.schemas import (
     ErrorResponse,
     HealthResponse,
@@ -46,27 +57,36 @@ logging.basicConfig(
 logger = logging.getLogger("cv-inference")
 
 # ============================================================
-# Graceful degradation: optional capabilities
+# Model stack (optional: the app starts without torch)
 # ============================================================
 
 TORCH_AVAILABLE = False
+MODEL_IMPORT_ERROR: Optional[str] = None
 try:
     from app import model as model_module
     TORCH_AVAILABLE = True
-except Exception as e:  # noqa: BLE001 — any import failure means "not available"
+except (ImportError, OSError) as e:
     model_module = None
-    logging.warning("PyTorch/model stack not available: %s", e)
+    MODEL_IMPORT_ERROR = f"{type(e).__name__}: {e}"
+    logger.warning("Model stack not available, inference disabled: %s", MODEL_IMPORT_ERROR)
 
-PIL_AVAILABLE = False
-try:
-    from PIL import Image, UnidentifiedImageError
-    PIL_AVAILABLE = True
-except Exception as e:  # noqa: BLE001
-    logging.warning("Pillow not available: %s", e)
+
+def _unavailable_detail() -> str:
+    return f"Inference unavailable: the model stack failed to import ({MODEL_IMPORT_ERROR})"
+
 
 # ============================================================
-# Rate limiting
+# Limits
 # ============================================================
+
+PREDICT_RATE_LIMIT = os.environ.get("PREDICT_RATE_LIMIT", "").strip() or "10/minute"
+INFO_RATE_LIMIT = os.environ.get("INFO_RATE_LIMIT", "").strip() or "60/minute"
+for _value in (PREDICT_RATE_LIMIT, INFO_RATE_LIMIT):
+    parse_many(_value)  # malformed limit strings fail at startup, not per request
+
+# Decoding is bounded separately from inference: MAX_IMAGE_SIDE only applies
+# after the full-resolution image is in memory (about 3 bytes per pixel).
+MAX_IMAGE_PIXELS = env_int("MAX_IMAGE_PIXELS", 50_000_000)
 
 limiter = Limiter(key_func=get_remote_address)
 
@@ -82,11 +102,13 @@ async def verify_api_key(api_key: Optional[str] = Depends(_api_key_header)):
 
     Reading the env var per-request (rather than at import time) keeps the
     dependency testable and lets the key be rotated without code changes.
+    The comparison is constant-time so response timing does not reveal how
+    much of a guessed key was right.
     """
     configured = os.environ.get("API_KEY", "")
     if not configured:
         return  # dev mode: no key configured, allow all
-    if api_key != configured:
+    if not secrets.compare_digest((api_key or "").encode(), configured.encode()):
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
 
@@ -96,19 +118,24 @@ async def verify_api_key(api_key: Optional[str] = Depends(_api_key_header)):
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Optionally warm-start the model (WARM_START=true). Default is lazy."""
-    if TORCH_AVAILABLE:
-        try:
-            model_module.warm_start_if_requested()
-        except Exception as e:  # noqa: BLE001 — warm start is best-effort
-            logger.warning("Warm start failed (model will lazy-load): %s", e)
+    """Warn when auth is off; with WARM_START=true, start the model load.
+
+    The load runs in a background thread: uvicorn binds the port only after
+    the lifespan startup returns, so loading inline would make /healthz
+    unreachable until the model is in memory.
+    """
+    if not os.environ.get("API_KEY"):
+        logger.warning("API_KEY is not set: authentication is disabled (development mode)")
+    if TORCH_AVAILABLE and model_module.warm_start_requested():
+        logger.info("WARM_START enabled: loading the model in a background thread")
+        model_module.start_background_load()
     yield
 
 
 app = FastAPI(
     title="CV Inference API",
     description="Template service for serving PyTorch computer-vision models",
-    version="1.0.0",
+    version=__version__,
     lifespan=lifespan,
 )
 
@@ -116,12 +143,9 @@ app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 # CORS: explicit allowlist from the environment. Defaults cover local
-# development only — set ALLOWED_ORIGINS (comma-separated) in production.
-ALLOWED_ORIGINS = (
-    os.environ.get("ALLOWED_ORIGINS", "").split(",")
-    if os.environ.get("ALLOWED_ORIGINS")
-    else ["http://localhost:5173", "http://localhost:3000"]
-)
+# development only; set ALLOWED_ORIGINS (comma-separated) in production.
+ALLOWED_ORIGINS = env_list("ALLOWED_ORIGINS") or [
+    "http://localhost:5173", "http://localhost:3000"]
 
 app.add_middleware(
     CORSMiddleware,
@@ -148,20 +172,20 @@ def healthz():
     tags=["probes"],
 )
 def readyz():
-    """Readiness probe. 503 until the model is loaded (lazy load means this
-    stays 503 until the first /predict, unless WARM_START=true)."""
-    loaded = TORCH_AVAILABLE and model_module.is_loaded()
-    if not loaded:
-        detail = (
-            "model not loaded yet" if TORCH_AVAILABLE
-            else "torch not installed — inference unavailable"
-        )
-        # Same body shape as the 200 response, as documented in `responses`.
-        return JSONResponse(
-            status_code=503,
-            content=ReadyResponse(ready=False, model_loaded=False, detail=detail).model_dump(),
-        )
-    return ReadyResponse(ready=True, model_loaded=True)
+    """Readiness probe. 503 until the model is in memory: until the first
+    /predict in lazy mode, until the background load finishes with
+    WARM_START=true."""
+    if not TORCH_AVAILABLE:
+        detail = f"model stack unavailable ({MODEL_IMPORT_ERROR})"
+    elif not model_module.is_loaded():
+        detail = model_module.not_ready_reason()
+    else:
+        return ReadyResponse(ready=True, model_loaded=True)
+    # Same body shape as the 200 response, as documented in `responses`.
+    return JSONResponse(
+        status_code=503,
+        content=ReadyResponse(ready=False, model_loaded=False, detail=detail).model_dump(),
+    )
 
 
 # ============================================================
@@ -175,10 +199,10 @@ def readyz():
     responses={401: {"model": ErrorResponse}, 503: {"model": ErrorResponse}},
     tags=["model"],
 )
-@limiter.limit("60/minute")
+@limiter.limit(INFO_RATE_LIMIT)
 def get_model_info(request: Request):
     if not TORCH_AVAILABLE:
-        raise HTTPException(503, "torch not installed — model info unavailable")
+        raise HTTPException(503, _unavailable_detail())
     return ModelInfoResponse(**model_module.model_info())
 
 
@@ -193,11 +217,13 @@ def get_model_info(request: Request):
     responses={
         400: {"model": ErrorResponse},
         401: {"model": ErrorResponse},
+        413: {"model": ErrorResponse},
+        500: {"model": ErrorResponse},
         503: {"model": ErrorResponse},
     },
     tags=["model"],
 )
-@limiter.limit("10/minute")
+@limiter.limit(PREDICT_RATE_LIMIT)
 def predict(
     request: Request,
     file: UploadFile = File(..., description="Image file (PNG/JPEG/WebP...)"),
@@ -213,26 +239,38 @@ def predict(
     /readyz to know when the model is warm.
     """
     if not TORCH_AVAILABLE:
-        raise HTTPException(
-            503, "Inference unavailable: torch is not installed in this image")
-    if not PIL_AVAILABLE:
-        raise HTTPException(503, "Inference unavailable: Pillow is not installed")
+        raise HTTPException(503, _unavailable_detail())
 
     try:
-        image = Image.open(file.file)
-        image.load()
+        image = Image.open(file.file)  # reads the header only
+    except Image.DecompressionBombError:  # Pillow's own cap (~179 Mpx)
+        raise HTTPException(413, "Image is too large to decode")
     except UnidentifiedImageError:
         raise HTTPException(400, "Uploaded file is not a recognisable image")
-    except Exception as e:  # noqa: BLE001
-        raise HTTPException(400, f"Could not read uploaded image: {e}")
+    except Exception:  # noqa: BLE001
+        logger.warning("Could not open uploaded image", exc_info=True)
+        raise HTTPException(400, "Could not read uploaded image")
+
+    width, height = image.size
+    if width * height > MAX_IMAGE_PIXELS:
+        raise HTTPException(
+            413, f"Image is {width}x{height} pixels; the limit is "
+                 f"MAX_IMAGE_PIXELS={MAX_IMAGE_PIXELS}")
 
     try:
+        image.load()
+    except Exception:  # noqa: BLE001
+        logger.warning("Could not decode uploaded image", exc_info=True)
+        raise HTTPException(400, "Could not read uploaded image")
+
+    try:
+        model_module.get_model()  # the first call loads the model; keep it out of inference_ms
         start = time.perf_counter()
         result = model_module.predict(image, include_mask=include_mask)
         elapsed_ms = (time.perf_counter() - start) * 1000.0
-    except Exception as e:  # noqa: BLE001
+    except Exception:  # noqa: BLE001
         logger.exception("Inference failed")
-        raise HTTPException(500, f"Inference failed: {e}")
+        raise HTTPException(500, "Inference failed; see the server logs")
 
     return PredictResponse(
         model_name=model_module.model_info()["model_name"],

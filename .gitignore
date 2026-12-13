@@ -18,11 +18,17 @@ htmlcov/
 .env.*
 !.env.example
 
-# Model weights
+# Data and model weights
+data/
+weights/
+checkpoints/
+models/
 *.pth
+*.pt
 *.ckpt
 *.onnx
-models/
+*.safetensors
+*.gguf
 
 # Editor / OS
 .idea/

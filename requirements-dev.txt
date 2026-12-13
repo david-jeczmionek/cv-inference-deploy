@@ -1,0 +1,4 @@
+# Runtime dependencies plus the test tools.
+-r requirements.txt
+pytest==9.2.0
+httpx==0.25.2

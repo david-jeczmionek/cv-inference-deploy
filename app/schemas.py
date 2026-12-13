@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class HealthResponse(BaseModel):
-    """Liveness: the process is up. Always 200 while the server runs."""
+    """Liveness: the process is up. Always 200 while the server answers."""
     status: str = "ok"
 
 
@@ -42,7 +42,10 @@ class PredictResponse(BaseModel):
         default=None,
         description="Palettised PNG of the per-pixel class map, base64-encoded. "
                     "Present only when include_mask=true.")
-    inference_ms: float = Field(description="Model inference wall time in milliseconds")
+    inference_ms: float = Field(
+        description="Server-side time for preprocessing, the forward pass and "
+                    "postprocessing (histogram, optional mask PNG), in milliseconds. "
+                    "Excludes the one-off model load on the first request.")
 
 
 class ErrorResponse(BaseModel):

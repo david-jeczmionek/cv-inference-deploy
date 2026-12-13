@@ -4,13 +4,16 @@
 # Run:   docker run -p 8080:8080 cv-inference
 #
 # Notes:
-# - CPU-only torch wheels are pulled from the official index; for a smaller
-#   image, point pip at https://download.pytorch.org/whl/cpu instead.
+# - torch comes from PyPI. On linux/amd64 that is the CUDA build (plus
+#   nvidia-* wheels, several GB in total); on linux/arm64 it is CPU-only. For a
+#   smaller amd64 image install torch/torchvision from
+#   https://download.pytorch.org/whl/cpu (see README Limitations).
+# - Python 3.11, the version CI tests.
 # - Runs as a non-root user (required or recommended by most platforms).
-# - The model is loaded lazily on the first request; the container is "up"
-#   (and /healthz green) within a couple of seconds.
+# - The model is loaded lazily on the first request; /healthz answers a few
+#   seconds after start (the torch import), before the model is loaded.
 
-FROM python:3.12-slim
+FROM python:3.11-slim
 
 WORKDIR /app
 
