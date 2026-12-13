@@ -86,19 +86,19 @@ def load_weights(model: torch.nn.Module, weights_path: str,
 
     checkpoint = torch.load(str(path), map_location=device)
 
-    if path.suffix in (".ckpt", ".cpkt"):
+    if path.suffix == ".ckpt":
         # PyTorch Lightning checkpoint: state dict nested under "state_dict"
-        state_dict = checkpoint.get("state_dict", checkpoint)
+        state_dict = (checkpoint.get("state_dict", checkpoint)
+                      if isinstance(checkpoint, dict) else checkpoint)
         # Strip the LightningModule attribute prefix if present
         state_dict = {
             (k[len("model."):] if k.startswith("model.") else k): v
             for k, v in state_dict.items()
         }
     elif path.suffix == ".pth":
-        # Plain state dict (or a full checkpoint dict saved manually)
-        state_dict = checkpoint.get("state_dict", checkpoint) \
-            if isinstance(checkpoint, dict) and "state_dict" in checkpoint \
-            else checkpoint
+        # Plain state dict, or a manually saved dict with a "state_dict" key
+        state_dict = (checkpoint.get("state_dict", checkpoint)
+                      if isinstance(checkpoint, dict) else checkpoint)
     else:
         raise ValueError(
             f"Unsupported weight format: {path.suffix} (expected .ckpt or .pth)")

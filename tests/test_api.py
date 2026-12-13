@@ -38,9 +38,10 @@ def test_readyz_503_before_model_loaded(monkeypatch):
         monkeypatch.setattr(model_module, "_model", None)
     resp = client.get("/readyz")
     assert resp.status_code == 503
-    body = resp.json()["detail"]
+    body = resp.json()
     assert body["ready"] is False
     assert body["model_loaded"] is False
+    assert body["detail"]
 
 
 # ============================================================
@@ -127,15 +128,30 @@ def test_predict_returns_histogram(dummy_model):
 
 
 def test_predict_with_mask(dummy_model):
+    import base64
+
+    import numpy as np
+    from PIL import Image
+
     resp = client.post(
         "/predict?include_mask=true",
         files={"file": ("test.png", _make_test_image(), "image/png")},
     )
     assert resp.status_code == 200
+    mask = Image.open(io.BytesIO(base64.b64decode(resp.json()["mask_png_base64"])))
+    assert mask.format == "PNG" and mask.mode == "P"
+    assert mask.size == (32, 24)
+    assert np.all(np.asarray(mask) == 0)      # class index 0 = background
+
+
+def test_predict_downscales_to_max_side(dummy_model):
+    resp = client.post(
+        "/predict",
+        files={"file": ("big.png", _make_test_image(2 * dummy_model.MAX_SIDE, 300), "image/png")},
+    )
+    assert resp.status_code == 200
     body = resp.json()
-    assert isinstance(body["mask_png_base64"], str)
-    # base64 PNG magic bytes
-    assert body["mask_png_base64"].startswith("iVBOR")
+    assert body["width"] == dummy_model.MAX_SIDE and body["height"] == 150
 
 
 def test_predict_rejects_non_image(dummy_model):
@@ -159,3 +175,40 @@ def test_readyz_200_after_model_loaded(dummy_model):
     resp = client.get("/readyz")
     assert resp.status_code == 200
     assert resp.json() == {"ready": True, "model_loaded": True, "detail": None}
+
+
+# ============================================================
+# Checkpoint loading
+# ============================================================
+
+@requires_model_stack
+@pytest.mark.parametrize("suffix, wrap", [(".ckpt", True), (".pth", False), (".pth", True)])
+def test_load_weights_formats(tmp_path, suffix, wrap):
+    import torch
+    from app import model as model_module
+
+    torch.manual_seed(0)
+    src = torch.nn.Sequential(torch.nn.Conv2d(3, 4, 1), torch.nn.Conv2d(4, 2, 1))
+    state = src.state_dict()
+    if suffix == ".ckpt":     # Lightning: nested and prefixed with the module attribute
+        state = {"state_dict": {f"model.{k}": v for k, v in state.items()}, "epoch": 3}
+    elif wrap:
+        state = {"state_dict": state}
+    path = tmp_path / f"weights{suffix}"
+    torch.save(state, path)
+
+    dst = torch.nn.Sequential(torch.nn.Conv2d(3, 4, 1), torch.nn.Conv2d(4, 2, 1))
+    model_module.load_weights(dst, str(path), torch.device("cpu"))
+    for a, b in zip(src.state_dict().values(), dst.state_dict().values()):
+        assert torch.equal(a, b)
+
+
+@requires_model_stack
+def test_load_weights_rejects_unknown_suffix(tmp_path):
+    import torch
+    from app import model as model_module
+
+    path = tmp_path / "weights.bin"
+    torch.save({}, path)
+    with pytest.raises(ValueError):
+        model_module.load_weights(torch.nn.Linear(1, 1), str(path), torch.device("cpu"))

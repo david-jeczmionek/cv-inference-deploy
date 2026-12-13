@@ -2,11 +2,11 @@
 image segmentation endpoint, graceful degradation when optional capabilities
 are missing.
 
-Patterns worth stealing
------------------------
+Design notes
+------------
 - Graceful degradation: heavy/optional imports are wrapped in try/except and
   gated behind *_AVAILABLE flags. The app always starts; endpoints that need
-  a missing capability return 503 with a actionable message instead of the
+  a missing capability return 503 with an actionable message instead of the
   whole service crash-looping.
 - Liveness vs readiness split: /healthz says "process is up" (always 200),
   /readyz says "model is loaded, send traffic" (503 until then). Point your
@@ -20,10 +20,12 @@ Patterns worth stealing
 import logging
 import os
 import time
+from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -92,10 +94,22 @@ async def verify_api_key(api_key: Optional[str] = Depends(_api_key_header)):
 # App + middleware
 # ============================================================
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Optionally warm-start the model (WARM_START=true). Default is lazy."""
+    if TORCH_AVAILABLE:
+        try:
+            model_module.warm_start_if_requested()
+        except Exception as e:  # noqa: BLE001 — warm start is best-effort
+            logger.warning("Warm start failed (model will lazy-load): %s", e)
+    yield
+
+
 app = FastAPI(
     title="CV Inference API",
     description="Template service for serving PyTorch computer-vision models",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 app.state.limiter = limiter
@@ -115,16 +129,6 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type", "X-API-Key"],
 )
-
-
-@app.on_event("startup")
-def startup_event() -> None:
-    """Optionally warm-start the model (WARM_START=true). Default is lazy."""
-    if TORCH_AVAILABLE:
-        try:
-            model_module.warm_start_if_requested()
-        except Exception as e:  # noqa: BLE001 — warm start is best-effort
-            logger.warning("Warm start failed (model will lazy-load): %s", e)
 
 
 # ============================================================
@@ -152,9 +156,10 @@ def readyz():
             "model not loaded yet" if TORCH_AVAILABLE
             else "torch not installed — inference unavailable"
         )
-        raise HTTPException(
+        # Same body shape as the 200 response, as documented in `responses`.
+        return JSONResponse(
             status_code=503,
-            detail=ReadyResponse(ready=False, model_loaded=False, detail=detail).model_dump(),
+            content=ReadyResponse(ready=False, model_loaded=False, detail=detail).model_dump(),
         )
     return ReadyResponse(ready=True, model_loaded=True)
 

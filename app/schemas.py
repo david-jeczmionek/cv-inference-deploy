@@ -2,7 +2,7 @@
 
 from typing import Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class HealthResponse(BaseModel):
@@ -12,12 +12,16 @@ class HealthResponse(BaseModel):
 
 class ReadyResponse(BaseModel):
     """Readiness: whether the model is loaded and traffic can be served."""
+    model_config = ConfigDict(protected_namespaces=())  # allow "model_*" field names
+
     ready: bool
     model_loaded: bool
     detail: Optional[str] = None
 
 
 class ModelInfoResponse(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
+
     model_name: str
     loaded: bool
     device: Optional[str] = None
@@ -27,6 +31,8 @@ class ModelInfoResponse(BaseModel):
 
 
 class PredictResponse(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
+
     model_name: str
     width: int = Field(description="Width of the image as processed (after any downscaling)")
     height: int = Field(description="Height of the image as processed")

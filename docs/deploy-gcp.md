@@ -38,8 +38,9 @@ gcloud run deploy cv-inference \
 
 Sizing guidance:
 
-- `--memory`: a pretrained DeepLabV3-ResNet50 plus torch runtime needs roughly
-  1.5 GB resident; 2 Gi is a safe floor. Larger models scale accordingly.
+- `--memory`: a pretrained DeepLabV3-ResNet50 plus torch runtime needs on the
+  order of 1.5 GB resident at 1024 px inputs (estimate, not measured here);
+  start at 2 Gi and check the instance memory metrics.
 - `--cpu 2` (or more) meaningfully reduces CPU inference latency; torch
   parallelises convolutions across cores.
 - `--concurrency`: consider lowering it (e.g. `--concurrency 4`) — inference
@@ -65,8 +66,8 @@ import time:
 - every cold start pays the full load cost even for requests that only hit
   `/healthz` (e.g. platform probes, uptime checks).
 
-With lazy loading, the container binds the port in ~2 s, probes pass, and the
-model loads on the first real `/predict`. Configure the probes accordingly:
+With lazy loading, the container binds the port as soon as uvicorn starts,
+probes pass, and the model loads on the first real `/predict`. Configure the probes accordingly:
 
 - **startup/liveness probe** → `/healthz` (always 200 while the process is up)
 - **readiness signal for your own monitoring** → `/readyz` (503 until loaded)
