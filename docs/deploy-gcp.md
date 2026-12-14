@@ -1,8 +1,12 @@
 # Deploying to Google Cloud Run
 
-Cloud Run is a good fit for this template: it runs any container listening on
-`$PORT`, scales to zero, and bills per request. The notes below use placeholder
-values — substitute your own project ID and region.
+Cloud Run runs any container listening on `$PORT`, scales to zero and bills
+per request. The notes below use placeholder values: substitute your own
+project ID and region.
+
+Not deployed as part of this repo, and the images were not rebuilt for the
+torch 2.15 upgrade. Sizing and timing statements are estimates; measure them
+in your own account.
 
 ## Build and push
 
@@ -47,8 +51,9 @@ gcloud secrets add-iam-policy-binding cv-inference-api-key \
 gcloud run deploy cv-inference \
   --image "$REGION-docker.pkg.dev/$PROJECT_ID/$REPO/cv-inference:latest" \
   --region "$REGION" \
-  --memory 2Gi \
+  --memory 4Gi \
   --cpu 2 \
+  --concurrency 1 \
   --port 8080 \
   --allow-unauthenticated \
   --set-secrets "API_KEY=cv-inference-api-key:latest" \
@@ -57,23 +62,31 @@ gcloud run deploy cv-inference \
 
 Sizing guidance:
 
-- `--memory`: a pretrained DeepLabV3-ResNet50 plus torch runtime needs on the
-  order of 1.5 GB resident at 1024 px inputs (estimate, not measured here);
-  start at 2 Gi and check the instance memory metrics.
-- `--cpu 2` (or more) meaningfully reduces CPU inference latency; torch
-  parallelises convolutions across cores.
-- `--concurrency`: consider lowering it (e.g. `--concurrency 4`) — inference
-  is CPU-bound, and high concurrency on one instance just queues requests.
+- `--memory`: estimate, not measured in the container image: a pretrained
+  DeepLabV3-ResNet50 with a 1024 px input needs well over 2 GB at peak on CPU
+  (activations dominate and grow with image size and with each request in
+  flight). Start at 4 Gi and check the instance memory metrics. The
+  downloaded weights (about 160 MB) live in instance memory on Cloud Run and
+  count against the limit.
+- `--cpu 2` or more should lower CPU latency (estimate): torch parallelises
+  convolutions across cores.
+- `--concurrency`: use 1 unless you have sized memory for more. Requests run
+  in parallel threads, each with its own activation memory, so concurrency
+  multiplies memory use and slows every request. The app also caps
+  simultaneous forward passes with `MAX_CONCURRENT_INFERENCES` (default 1)
+  and answers 503 with `Retry-After` when the wait exceeds
+  `INFERENCE_QUEUE_TIMEOUT_S`.
 
 ## Rate limits
 
 The limits key on the client IP, but the connection reaching the container
 comes from Cloud Run's proxy, not the client. Unless uvicorn trusts
 `X-Forwarded-For` (`FORWARDED_ALLOW_IPS`), all clients share one bucket per
-instance. uvicorn 0.24 accepts exact IPs or `*`, and with `*` it uses the
-first `X-Forwarded-For` entry, which clients can set themselves. Check the
-access log for real client addresses, and put hard limits in front of the
-service (e.g. Cloud Armor on an external load balancer) if you need them.
+instance. uvicorn accepts exact IPs, networks in CIDR notation, or `*`.
+Prefer the address range of the proxy that reaches the container over `*`,
+which trusts any sender. Check the access log for real client addresses, and
+put hard limits in front of the service (e.g. Cloud Armor on an external load
+balancer) if you need them.
 
 ## Why lazy model loading matters here
 
@@ -82,13 +95,13 @@ Cloud Run considers a container healthy as soon as it accepts connections on
 import time:
 
 - startup can exceed the timeout and the revision never becomes ready;
-- the memory spike during weight loading happens before the platform has any
-  signal about the container, making OOM kills hard to diagnose;
 - every cold start pays the full load cost even for requests that only hit
   `/healthz` (e.g. platform probes, uptime checks).
 
 With lazy loading, the container binds the port as soon as uvicorn starts,
-probes pass, and the model loads on the first real `/predict`. Configure the probes accordingly:
+probes pass, and the model loads on the first real `/predict`. Peak memory is
+the same either way. The trade-off: a model that cannot load is found by the
+first request, not by the rollout. Configure the probes accordingly:
 
 - **startup/liveness probe** → `/healthz` (always 200 while the process is up)
 - **readiness signal for your own monitoring** → `/readyz` (503 until loaded)
@@ -103,11 +116,17 @@ memory, add an HTTP startup probe on `/readyz`, e.g.
 (failureThreshold × periodSeconds may not exceed 600 s). A failed warm load
 keeps `/readyz` at 503, so the instance never becomes ready and is replaced.
 
+The background load needs CPU outside requests: with request-based billing
+Cloud Run throttles CPU between requests, so keep the `/readyz` startup probe
+(CPU is available while a startup probe runs) or set `--no-cpu-throttling`.
+Check the current Cloud Run documentation for the startup-probe limits, which
+are longer for GPU services.
+
 ## min-instances trade-off
 
 - `--min-instances 0` (default): scale to zero, pay nothing when idle, but the
   first request after idle pays container cold start **plus** the lazy model
-  load (tens of seconds for large models).
+  load (the weight download and build; measure it in your account).
 - `--min-instances 1`: one instance always warm; combine with `WARM_START=true`
   so the kept-warm instance also has the model in memory, making first-request
   latency consistently low. You pay for the idle instance.
@@ -118,8 +137,9 @@ A common pattern: `min-instances 1` + `WARM_START=true` for production,
 ## GPU
 
 Cloud Run supports GPU (e.g. `--gpu 1 --gpu-type nvidia-l4`) in supported
-regions — deploy the `Dockerfile.gpu` image. An L4 needs at least
+regions. Deploy the `Dockerfile.gpu` image. An L4 needs at least
 `--cpu 4` and `--memory 16Gi`, and GPU services require instance-based
-billing (`--no-cpu-throttling`), so the `--cpu 2 --memory 2Gi` command above
-must change too. For sustained heavy load, a GKE node pool with GPUs is
-usually more cost-effective.
+billing (`--no-cpu-throttling`), so the `--cpu 2 --memory 4Gi` command above
+must change too. `Dockerfile.gpu` uses a CUDA 13.2 base image, so check that
+the GPU driver on the platform supports it. For sustained heavy load, a GKE
+node pool with GPUs may cost less (estimate; compare in your account).

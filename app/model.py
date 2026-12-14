@@ -6,11 +6,14 @@ By default the model is loaded on the first /predict, not at import or
 startup time. On serverless platforms (Cloud Run, Fargate with small task
 sizes) this matters for two reasons:
 
-1. Startup memory spikes: loading a large model during container boot can
-   OOM the instance before the health check ever passes.
+1. The port opens within the startup-probe timeout, however long the
+   weights take to download and load.
 2. Cold-start latency: the platform considers the container "up" as soon as
    the port is open. Deferring the model load means /healthz responds
    immediately, and only the first /predict call pays the load cost.
+
+The trade-off: a model that cannot load is found by the first request, not
+by the rollout. Peak memory is the same either way.
 
 WARM_START=true starts the load in a background thread at startup instead
 (useful with min-instances > 0, so the first user request is fast). The port
@@ -18,6 +21,7 @@ still opens immediately and /readyz turns 200 once the model is in memory.
 """
 
 import base64
+import inspect
 import io
 import logging
 import os
@@ -30,7 +34,7 @@ import torch
 from PIL import Image
 from torchvision.models import segmentation as segmentation_models
 
-from app.config import env_int, env_list
+from app.config import env_bool, env_int, env_list, env_str
 
 logger = logging.getLogger("cv-inference")
 
@@ -51,6 +55,57 @@ _IMAGENET_STD = [0.229, 0.224, 0.225]
 # inference to bound memory and latency.
 MAX_SIDE = env_int("MAX_IMAGE_SIDE", 1024)
 
+DEFAULT_MODEL_NAME = "deeplabv3_resnet50"
+WEIGHT_SUFFIXES = (".ckpt", ".pth", ".pt")
+
+# Optional cap on torch's intra-op threads. Unset keeps torch's default, which
+# under a container CPU quota is the host core count.
+_TORCH_THREADS = env_int("TORCH_NUM_THREADS", 0, minimum=0)
+if _TORCH_THREADS:
+    torch.set_num_threads(_TORCH_THREADS)
+
+# Each concurrent forward pass holds its own activations, so memory and CPU
+# scale with concurrency. Requests beyond the cap wait, then get a 503.
+MAX_CONCURRENT_INFERENCES = env_int("MAX_CONCURRENT_INFERENCES", 1)
+INFERENCE_QUEUE_TIMEOUT_S = env_int("INFERENCE_QUEUE_TIMEOUT_S", 30)
+_inference_slots = threading.BoundedSemaphore(MAX_CONCURRENT_INFERENCES)
+
+
+class InferenceBusy(RuntimeError):
+    """All inference slots stayed taken for INFERENCE_QUEUE_TIMEOUT_S."""
+
+
+def model_name() -> str:
+    return env_str("MODEL_NAME", DEFAULT_MODEL_NAME)
+
+
+def _resolve_factory(name: str):
+    """Return the torchvision segmentation factory called ``name``.
+
+    A plain getattr would also accept classes (``DeepLabV3``) and submodules
+    (``deeplabv3``), which fail later with an unrelated TypeError on every
+    request.
+    """
+    factory = getattr(segmentation_models, name, None)
+    if name.startswith("_") or not inspect.isfunction(factory):
+        valid = sorted(n for n in dir(segmentation_models)
+                       if not n.startswith("_")
+                       and inspect.isfunction(getattr(segmentation_models, n)))
+        raise ValueError(
+            f"Unknown torchvision segmentation model: {name!r}. Valid names: "
+            f"{', '.join(valid)}")
+    return factory
+
+
+def _check_weights_path(weights_path: str) -> None:
+    if weights_path:
+        path = Path(weights_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"WEIGHTS_PATH does not exist: {path}")
+        if path.suffix not in WEIGHT_SUFFIXES:
+            raise ValueError(f"Unsupported weight format: {path.suffix} "
+                             f"(expected one of {', '.join(WEIGHT_SUFFIXES)})")
+
 
 def _class_names() -> List[str]:
     """Label list of the served model, from NUM_CLASSES / CLASS_NAMES.
@@ -65,7 +120,11 @@ def _class_names() -> List[str]:
     if names and len(names) != num_classes:
         raise ValueError(
             f"CLASS_NAMES has {len(names)} entries but NUM_CLASSES is {num_classes}")
+    if num_classes > 256:
+        raise ValueError(f"NUM_CLASSES is {num_classes}; the mask PNG is 8-bit, so at most 256")
     if names:
+        if len(set(names)) != len(names):
+            raise ValueError("CLASS_NAMES contains duplicate names; the histogram is keyed by name")
         return names
     if num_classes == len(VOC_CLASSES):
         return list(VOC_CLASSES)
@@ -73,6 +132,11 @@ def _class_names() -> List[str]:
 
 
 CLASS_NAMES: List[str] = _class_names()
+
+# A bad MODEL_NAME, WEIGHTS_PATH or WARM_START stops startup, in lazy mode too.
+_resolve_factory(model_name())
+_check_weights_path(env_str("WEIGHTS_PATH"))
+env_bool("WARM_START")
 
 # ============================================================
 # Lazy singleton state
@@ -84,6 +148,7 @@ _model_name: Optional[str] = None
 _lock = threading.Lock()
 _warm_thread: Optional[threading.Thread] = None
 _warm_failed = False
+_load_error: Optional[str] = None
 
 
 def select_device() -> torch.device:
@@ -111,6 +176,11 @@ def load_weights(model: torch.nn.Module, weights_path: str,
     auxiliary training head (aux_classifier.*). It is not used at inference,
     so its tensors are dropped when the target model has no such head.
 
+    Checkpoints are read with ``weights_only=True``, so only tensors and plain
+    containers are unpickled. A Lightning checkpoint that stores other Python
+    objects fails to load; re-save the state dict with ``torch.save``. The
+    head must match NUM_CLASSES (21 for the bundled VOC labels).
+
     The bundled demo uses pretrained torchvision weights and never calls
     this; it is the extension point for serving your own fine-tuned model
     (set WEIGHTS_PATH in the environment).
@@ -118,11 +188,9 @@ def load_weights(model: torch.nn.Module, weights_path: str,
     path = Path(weights_path)
     if not path.exists():
         raise FileNotFoundError(f"Weights file not found: {path}")
-    if path.suffix not in (".ckpt", ".pth"):
-        raise ValueError(
-            f"Unsupported weight format: {path.suffix} (expected .ckpt or .pth)")
+    _check_weights_path(weights_path)
 
-    checkpoint = torch.load(str(path), map_location=device)
+    checkpoint = torch.load(str(path), map_location=device, weights_only=True)
 
     state_dict = checkpoint
     if isinstance(checkpoint, dict):
@@ -153,46 +221,56 @@ def load_weights(model: torch.nn.Module, weights_path: str,
 
 def get_model() -> torch.nn.Module:
     """Return the model, loading it on first use (thread-safe lazy singleton)."""
-    global _model, _device, _model_name
+    global _model, _load_error
     if _model is not None:
         return _model
     with _lock:
         if _model is not None:  # double-checked locking
             return _model
+        try:
+            return _load_model()
+        except Exception as e:
+            _load_error = f"{type(e).__name__}"
+            raise
 
-        name = os.environ.get("MODEL_NAME", "deeplabv3_resnet50")
-        factory = getattr(segmentation_models, name, None)
-        if factory is None:
+
+def _load_model() -> torch.nn.Module:
+    """Build and load the model; called with ``_lock`` held."""
+    global _model, _device, _model_name, _load_error
+    name = model_name()
+    factory = _resolve_factory(name)
+
+    device = select_device()
+    logger.info("Loading model %s on %s ...", name, device)
+
+    weights_path = env_str("WEIGHTS_PATH")
+    if weights_path:
+        # Custom fine-tuned weights: build the architecture with the
+        # checkpoint's head size and no pretrained weights, then load.
+        model = factory(weights=None, weights_backbone=None,
+                        num_classes=len(CLASS_NAMES))
+        model = load_weights(model, weights_path, device)
+    else:
+        # Demo default: public pretrained torchvision checkpoint.
+        if len(CLASS_NAMES) != len(VOC_CLASSES):
             raise ValueError(
-                f"Unknown torchvision segmentation model: {name!r}. "
-                "See torchvision.models.segmentation for valid names.")
+                f"NUM_CLASSES/CLASS_NAMES give {len(CLASS_NAMES)} classes, but "
+                f"the pretrained weights have {len(VOC_CLASSES)}; set "
+                "WEIGHTS_PATH to serve a checkpoint with a different head.")
+        model = factory(weights="DEFAULT")
+        # The auxiliary head is training-only but torchvision still runs it
+        # on every eval forward pass.
+        if getattr(model, "aux_classifier", None) is not None:
+            model.aux_classifier = None
 
-        device = select_device()
-        logger.info("Loading model %s on %s ...", name, device)
+    model.eval()
+    model.to(device)
 
-        weights_path = os.environ.get("WEIGHTS_PATH", "")
-        if weights_path:
-            # Custom fine-tuned weights: build the architecture with the
-            # checkpoint's head size and no pretrained weights, then load.
-            model = factory(weights=None, weights_backbone=None,
-                            num_classes=len(CLASS_NAMES))
-            model = load_weights(model, weights_path, device)
-        else:
-            # Demo default: public pretrained torchvision checkpoint.
-            if len(CLASS_NAMES) != len(VOC_CLASSES):
-                raise ValueError(
-                    f"NUM_CLASSES/CLASS_NAMES give {len(CLASS_NAMES)} classes, but "
-                    f"the pretrained weights have {len(VOC_CLASSES)}; set "
-                    "WEIGHTS_PATH to serve a checkpoint with a different head.")
-            model = factory(weights="DEFAULT")
-
-        model.eval()
-        model.to(device)
-
-        _device = device
-        _model_name = name
-        _model = model
-        logger.info("Model %s ready on %s", name, device)
+    _device = device
+    _model_name = name
+    _model = model
+    _load_error = None
+    logger.info("Model %s ready on %s", name, device)
     return _model
 
 
@@ -202,7 +280,7 @@ def is_loaded() -> bool:
 
 def model_info() -> Dict:
     return {
-        "model_name": _model_name or os.environ.get("MODEL_NAME", "deeplabv3_resnet50"),
+        "model_name": _model_name or model_name(),
         "loaded": is_loaded(),
         "device": str(_device) if _device is not None else None,
         "num_classes": len(CLASS_NAMES),
@@ -212,7 +290,7 @@ def model_info() -> Dict:
 
 
 def warm_start_requested() -> bool:
-    return os.environ.get("WARM_START", "").strip().lower() in ("1", "true", "yes")
+    return env_bool("WARM_START")
 
 
 def start_background_load() -> threading.Thread:
@@ -230,7 +308,7 @@ def start_background_load() -> threading.Thread:
         global _warm_failed
         try:
             get_model()
-        except Exception:  # noqa: BLE001 — log it; /predict retries the load
+        except Exception:  # broad on purpose: log it; /predict retries the load
             _warm_failed = True
             logger.exception(
                 "Warm start failed; the model will load on the first /predict instead")
@@ -246,6 +324,8 @@ def not_ready_reason() -> str:
         return "model loading in the background (WARM_START)"
     if _warm_failed:
         return "warm start failed (see server logs); the model loads on the first /predict"
+    if _load_error:
+        return f"last model load failed ({_load_error}; see server logs); /predict retries it"
     return "model not loaded yet; it loads on the first /predict"
 
 
@@ -254,7 +334,7 @@ def not_ready_reason() -> str:
 # ============================================================
 
 def _preprocess(image: Image.Image) -> Tuple[torch.Tensor, Tuple[int, int]]:
-    """RGB-convert, bound size, normalise → NCHW float tensor."""
+    """RGB-convert, bound size, normalise to an NCHW float tensor."""
     image = image.convert("RGB")
     w, h = image.size
     if max(w, h) > MAX_SIDE:
@@ -268,22 +348,46 @@ def _preprocess(image: Image.Image) -> Tuple[torch.Tensor, Tuple[int, int]]:
     return tensor, image.size
 
 
+def _voc_palette() -> List[int]:
+    """Pascal VOC devkit colour map: class 0 is black, neighbours differ clearly."""
+    palette: List[int] = []
+    for i in range(256):
+        r = g = b = 0
+        c = i
+        for j in range(8):
+            r |= ((c >> 0) & 1) << (7 - j)
+            g |= ((c >> 1) & 1) << (7 - j)
+            b |= ((c >> 2) & 1) << (7 - j)
+            c >>= 3
+        palette.extend([r, g, b])
+    return palette
+
+
 def _mask_to_png_base64(class_map: np.ndarray) -> str:
     """Encode a HxW uint8 class-index map as a palettised PNG, base64-encoded."""
     mask = Image.fromarray(class_map.astype(np.uint8), mode="P")
-    # Simple deterministic palette: spread class indices across hues.
-    palette = []
-    for i in range(256):
-        palette.extend([(i * 37) % 256, (i * 97) % 256, (i * 163) % 256])
-    palette[0:3] = [0, 0, 0]  # background = black
-    mask.putpalette(palette)
+    # Preview palette only (Pascal VOC colour map); pixel values are class indices.
+    mask.putpalette(_voc_palette())
     buf = io.BytesIO()
     mask.save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-@torch.no_grad()
 def predict(image: Image.Image, include_mask: bool = False) -> Dict:
+    """Run segmentation on a PIL image, at most MAX_CONCURRENT_INFERENCES at a time.
+
+    Raises InferenceBusy when no slot frees up within INFERENCE_QUEUE_TIMEOUT_S.
+    """
+    if not _inference_slots.acquire(timeout=INFERENCE_QUEUE_TIMEOUT_S):
+        raise InferenceBusy("all inference slots are busy")
+    try:
+        return _predict(image, include_mask)
+    finally:
+        _inference_slots.release()
+
+
+@torch.inference_mode()
+def _predict(image: Image.Image, include_mask: bool) -> Dict:
     """Run segmentation on a PIL image.
 
     Returns a dict with the class histogram (fraction of pixels per detected

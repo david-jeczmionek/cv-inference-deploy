@@ -3,13 +3,13 @@
 # Build: docker build -f Dockerfile.gpu -t cv-inference-gpu .
 # Run:   docker run --gpus all -p 8080:8080 cv-inference-gpu
 #
-# The base image (amd64 only) already ships CUDA builds of torch 2.4.1 and
-# torchvision 0.19.1. They are filtered out of requirements so pip never
+# The base image (amd64 only; CUDA 13.2 needs a matching NVIDIA driver on the host) already ships CUDA builds of torch 2.15.0 and
+# torchvision 0.29.2. They are filtered out of requirements so pip never
 # touches them. Left in, pip would keep them only while the pins match the
 # base image; after any drift it would replace them with PyPI wheels that
 # bring their own multi-GB CUDA stack, possibly for a different CUDA version.
 
-FROM pytorch/pytorch:2.4.1-cuda12.1-cudnn9-runtime
+FROM pytorch/pytorch:2.15.0-cuda13.2-cudnn9-runtime
 
 WORKDIR /app
 

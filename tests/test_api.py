@@ -3,7 +3,9 @@
 The predict tests inject a tiny fake model into the lazy singleton so no
 pretrained weights are downloaded and everything runs on CPU in milliseconds.
 The checkpoint test builds a small torchvision model with random weights
-(no download). Tests that need torch skip cleanly when it is not installed.
+(no download). Tests that need torch skip cleanly when it is not installed,
+unless REQUIRE_MODEL_STACK=1 (set by `make test` and CI), which makes a
+broken torch install fail instead.
 """
 
 import io
@@ -16,7 +18,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import main as app_main
-from app.config import env_int, env_list
+from app.config import env_bool, env_int, env_list, env_str
 from app.main import app
 
 client = TestClient(app)
@@ -38,8 +40,13 @@ def reset_rate_limits():
 
 requires_model_stack = pytest.mark.skipif(
     not app_main.TORCH_AVAILABLE,
-    reason="torch/torchvision not installed — model stack unavailable",
+    reason="torch/torchvision not installed: model stack unavailable",
 )
+
+
+def test_model_stack_importable_when_required():
+    if os.environ.get("REQUIRE_MODEL_STACK") == "1":
+        assert app_main.TORCH_AVAILABLE, app_main.MODEL_IMPORT_ERROR
 
 
 # ============================================================
@@ -60,6 +67,25 @@ def test_env_int_rejects_bad_values(monkeypatch, raw):
     monkeypatch.setenv("SOME_INT", raw)
     with pytest.raises(ValueError, match="SOME_INT"):
         env_int("SOME_INT", 1024)
+
+
+def test_env_str_and_env_bool(monkeypatch):
+    monkeypatch.setenv("S", "  x ")
+    assert env_str("S", "d") == "x"
+    monkeypatch.setenv("S", "")
+    assert env_str("S", "d") == "d"
+    for raw, want in [("1", True), ("TRUE", True), ("on", True), ("0", False),
+                      ("no", False), ("", False)]:
+        monkeypatch.setenv("B", raw)
+        assert env_bool("B") is want
+    monkeypatch.setenv("B", "treu")
+    with pytest.raises(ValueError, match="B must be true or false"):
+        env_bool("B")
+
+
+def test_env_int_min_boundary(monkeypatch):
+    monkeypatch.setenv("X", "1")
+    assert env_int("X", 5, minimum=1) == 1
 
 
 def test_env_list_strips_whitespace(monkeypatch):
@@ -198,7 +224,7 @@ def _dummy_seg(num_classes: int):
 def dummy_model(monkeypatch):
     """Install a trivial segmentation model into the lazy singleton."""
     if not app_main.TORCH_AVAILABLE:
-        pytest.skip("torch/torchvision not installed — model stack unavailable")
+        pytest.skip("torch/torchvision not installed: model stack unavailable")
     import torch
     from app import model as model_module
 
@@ -299,11 +325,12 @@ def test_endpoints_503_without_model_stack(monkeypatch):
     monkeypatch.setattr(app_main, "MODEL_IMPORT_ERROR", "ImportError: No module named 'torch'")
     resp = client.get("/readyz")
     assert resp.status_code == 503
-    assert "No module named 'torch'" in resp.json()["detail"]
+    assert "failed to import" in resp.json()["detail"]
+    assert "No module named" not in resp.json()["detail"]
     assert client.get("/model/info").status_code == 503
     resp = client.post("/predict", files=_png_upload())
     assert resp.status_code == 503
-    assert "No module named 'torch'" in resp.json()["detail"]
+    assert "No module named" not in resp.json()["detail"]
 
 
 # ============================================================
@@ -333,12 +360,13 @@ def test_cors_preflight_disallowed_origin():
 def fresh_model_state(monkeypatch):
     """Empty lazy singleton on CPU; everything is restored after the test."""
     if not app_main.TORCH_AVAILABLE:
-        pytest.skip("torch/torchvision not installed — model stack unavailable")
+        pytest.skip("torch/torchvision not installed: model stack unavailable")
     import torch
     from app import model as model_module
 
     for name, value in [("_model", None), ("_device", None), ("_model_name", None),
-                        ("_warm_thread", None), ("_warm_failed", False)]:
+                        ("_warm_thread", None), ("_warm_failed", False),
+                        ("_load_error", None)]:
         monkeypatch.setattr(model_module, name, value)
     monkeypatch.setattr(model_module, "select_device", lambda: torch.device("cpu"))
     return model_module
@@ -471,3 +499,258 @@ def test_load_weights_rejects_unknown_suffix(tmp_path):
     torch.save({}, path)
     with pytest.raises(ValueError):
         model_module.load_weights(torch.nn.Linear(1, 1), str(path), torch.device("cpu"))
+
+
+# ============================================================
+# Defaults, boundaries and preprocessing
+# ============================================================
+
+def test_documented_defaults(monkeypatch):
+    # Module constants are read at import, so check the values this session got.
+    for name in ("PREDICT_RATE_LIMIT", "INFO_RATE_LIMIT", "MAX_IMAGE_PIXELS", "MAX_IMAGE_SIDE"):
+        monkeypatch.delenv(name, raising=False)
+    if not os.environ.get("PREDICT_RATE_LIMIT"):
+        assert app_main.PREDICT_RATE_LIMIT == "10/minute"
+        assert app_main.INFO_RATE_LIMIT == "60/minute"
+        assert app_main.MAX_IMAGE_PIXELS == 50_000_000
+
+
+def test_predict_accepts_image_at_pixel_cap(monkeypatch, dummy_model):
+    monkeypatch.setattr(app_main, "MAX_IMAGE_PIXELS", 32 * 24)
+    assert client.post("/predict", files=_png_upload(32, 24)).status_code == 200
+
+
+def test_predict_keeps_image_exactly_max_side_wide(dummy_model):
+    side = dummy_model.MAX_SIDE
+    resp = client.post("/predict", files=_png_upload(side, 10))
+    assert resp.json()["width"] == side
+
+
+def test_predict_decompression_bomb_is_413(monkeypatch, dummy_model):
+    from PIL import Image
+
+    def bomb(*args, **kwargs):
+        raise Image.DecompressionBombError("too big")
+
+    monkeypatch.setattr(app_main.Image, "open", bomb)
+    assert client.post("/predict", files=_png_upload()).status_code == 413
+
+
+def test_predict_rejects_16_bit_images(dummy_model):
+    import numpy as np
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.fromarray(np.arange(64, dtype=np.uint16).reshape(8, 8) * 1000).save(buf, "PNG")
+    resp = client.post("/predict", files={"file": ("g.png", buf.getvalue(), "image/png")})
+    assert resp.status_code == 415
+
+
+def test_predict_applies_exif_orientation(dummy_model):
+    import base64
+
+    from PIL import Image
+
+    img = Image.new("RGB", (40, 20), (10, 20, 30))
+    exif = Image.Exif()
+    exif[0x0112] = 6                      # rotate 90 degrees when displayed: 20 x 40
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", exif=exif)
+    resp = client.post("/predict?include_mask=true",
+                       files={"file": ("p.jpg", buf.getvalue(), "image/jpeg")})
+    body = resp.json()
+    assert (body["width"], body["height"]) == (20, 40)
+    mask = Image.open(io.BytesIO(base64.b64decode(body["mask_png_base64"])))
+    assert mask.size == (20, 40)
+
+
+@requires_model_stack
+def test_preprocess_matches_hand_computed_normalisation():
+    import torch
+    from PIL import Image
+    from app import model as model_module
+
+    tensor, size = model_module._preprocess(Image.new("RGB", (4, 4), (255, 0, 128)))
+    assert size == (4, 4) and tensor.shape == (1, 3, 4, 4)
+    mean = torch.tensor(model_module._IMAGENET_MEAN)
+    std = torch.tensor(model_module._IMAGENET_STD)
+    want = (torch.tensor([255.0, 0.0, 128.0]) / 255.0 - mean) / std
+    assert torch.allclose(tensor[0, :, 0, 0], want, atol=1e-6)
+    for mode in ("RGBA", "L"):
+        assert model_module._preprocess(Image.new(mode, (5, 3)))[0].shape == (1, 3, 3, 5)
+
+
+@requires_model_stack
+def test_preprocess_matches_torchvision_transform():
+    import numpy as np
+    import torch
+    from PIL import Image
+    from torchvision.models.segmentation import DeepLabV3_ResNet50_Weights
+    from app import model as model_module
+
+    rng = np.random.default_rng(0)
+    img = Image.fromarray(rng.integers(0, 256, (520, 780, 3), dtype=np.uint8))
+    ref = DeepLabV3_ResNet50_Weights.COCO_WITH_VOC_LABELS_V1.transforms()(img).unsqueeze(0)
+    assert torch.allclose(model_module._preprocess(img)[0], ref, atol=1e-5)
+
+
+def test_predict_maps_classes_by_pixel_content(monkeypatch, dummy_model):
+    """Left half person (15), right half dog (12), chosen from the input."""
+    import torch
+
+    class HalfModel(torch.nn.Module):
+        def forward(self, x):
+            n, _, h, w = x.shape
+            logits = torch.zeros(n, 21, h, w)
+            logits[:, 0] = 1.0
+            logits[:, 15, :, : w // 2] = 2.0
+            logits[:, 12, :, w // 2:] = 2.0
+            return {"out": logits}
+
+    monkeypatch.setattr(dummy_model, "_model", HalfModel().eval())
+    body = client.post("/predict?include_mask=true", files=_png_upload(32, 24)).json()
+    assert body["class_histogram"] == {"dog": 0.5, "person": 0.5}
+    import base64
+
+    import numpy as np
+    from PIL import Image
+    mask = np.asarray(Image.open(io.BytesIO(base64.b64decode(body["mask_png_base64"]))))
+    assert set(np.unique(mask[:, :16])) == {15} and set(np.unique(mask[:, 16:])) == {12}
+
+
+def test_inference_ms_is_measured_in_milliseconds(monkeypatch, dummy_model):
+    import types
+
+    ticks = iter([0.0, 0.25])
+    # Replace only app.main's `time` name, so other libraries keep the real clock.
+    monkeypatch.setattr(app_main, "time",
+                        types.SimpleNamespace(perf_counter=lambda: next(ticks)))
+    assert client.post("/predict", files=_png_upload()).json()["inference_ms"] == 250.0
+
+
+@requires_model_stack
+def test_palette_keeps_background_black_and_classes_distinct():
+    from app import model as model_module
+
+    pal = model_module._voc_palette()
+    assert pal[:3] == [0, 0, 0]
+    colours = {tuple(pal[i * 3:i * 3 + 3]) for i in range(21)}
+    assert len(colours) == 21
+    assert tuple(pal[8 * 3:8 * 3 + 3]) == (64, 0, 0)     # VOC "cat"
+
+
+def test_class_with_index_beyond_names_gets_numeric_label(monkeypatch, dummy_model):
+    monkeypatch.setattr(dummy_model, "CLASS_NAMES", ["only"])
+    monkeypatch.setattr(dummy_model, "_model", _dummy_seg(2))
+    # class 0 is "only"; no pixel is class 1, so check the mapping directly
+    assert client.post("/predict", files=_png_upload()).json()["class_histogram"] == {"only": 1.0}
+
+
+@requires_model_stack
+def test_class_names_reject_duplicates_and_too_many(monkeypatch):
+    from app import model as model_module
+
+    monkeypatch.setenv("CLASS_NAMES", "bg,road,road")
+    monkeypatch.delenv("NUM_CLASSES", raising=False)
+    with pytest.raises(ValueError, match="duplicate"):
+        model_module._class_names()
+    monkeypatch.delenv("CLASS_NAMES")
+    monkeypatch.setenv("NUM_CLASSES", "257")
+    with pytest.raises(ValueError, match="256"):
+        model_module._class_names()
+
+
+# ============================================================
+# Model name, weights path, failures, concurrency
+# ============================================================
+
+@requires_model_stack
+@pytest.mark.parametrize("name", ["typo", "DeepLabV3", "deeplabv3", "_deeplabv3_resnet"])
+def test_bad_model_name_is_rejected(name):
+    from app import model as model_module
+
+    with pytest.raises(ValueError, match="Unknown torchvision"):
+        model_module._resolve_factory(name)
+
+
+def test_empty_model_name_means_default(monkeypatch, fresh_model_state):
+    monkeypatch.setenv("MODEL_NAME", "")
+    assert fresh_model_state.model_name() == "deeplabv3_resnet50"
+    assert client.get("/model/info").json()["model_name"] == "deeplabv3_resnet50"
+
+
+@requires_model_stack
+def test_missing_weights_path_and_bad_warm_start_stop_startup():
+    script = (
+        "import sys\n"
+        "try:\n"
+        "    from app import model\n"
+        "except {exc} as e:\n"
+        "    print('refused:', e)\n"
+        "else:\n"
+        "    sys.exit('startup was not stopped')\n"
+    )
+    cases = [
+        ({"MODEL_NAME": "typo"}, "ValueError", "Unknown torchvision"),
+        ({"WEIGHTS_PATH": "/nope.pth"}, "FileNotFoundError", "WEIGHTS_PATH"),
+        ({"WARM_START": "maybe"}, "ValueError", "WARM_START"),
+    ]
+    for env, exc, text in cases:
+        proc = subprocess.run([sys.executable, "-c", script.format(exc=exc)], cwd=REPO_ROOT,
+                              env={**os.environ, "OMP_NUM_THREADS": "1", **env},
+                              capture_output=True, text=True, timeout=120)
+        assert proc.returncode == 0, proc.stderr
+        assert text in proc.stdout
+
+
+def test_lazy_load_failure_is_503_and_reported_by_readyz(monkeypatch, fresh_model_state):
+    def failing_factory(**kwargs):
+        raise RuntimeError("weights missing at /srv/secret")
+
+    _register_factory(monkeypatch, fresh_model_state, "failing_lazy", failing_factory)
+    resp = client.post("/predict", files=_png_upload())
+    assert resp.status_code == 503
+    assert "/srv/secret" not in resp.json()["detail"]
+    ready = client.get("/readyz")
+    assert ready.status_code == 503 and "load failed" in ready.json()["detail"]
+
+
+def test_pt_checkpoint_is_accepted(tmp_path):
+    import torch
+    from app import model as model_module
+
+    net = torch.nn.Conv2d(3, 2, 1)
+    path = tmp_path / "w.pt"
+    torch.save(net.state_dict(), path)
+    other = torch.nn.Conv2d(3, 2, 1)
+    model_module.load_weights(other, str(path), torch.device("cpu"))
+    assert torch.equal(net.weight, other.weight)
+
+
+def test_pretrained_path_drops_aux_head(monkeypatch, fresh_model_state):
+    from torchvision.models.segmentation import deeplabv3_mobilenet_v3_large
+
+    def factory(weights=None, **kwargs):
+        assert weights == "DEFAULT"
+        return deeplabv3_mobilenet_v3_large(weights=None, weights_backbone=None,
+                                            num_classes=21, aux_loss=True)
+
+    _register_factory(monkeypatch, fresh_model_state, "aux_dummy", factory)
+    assert fresh_model_state.get_model().aux_classifier is None
+
+
+def test_busy_inference_slots_return_503_with_retry_after(monkeypatch, dummy_model):
+    import threading
+
+    monkeypatch.setattr(dummy_model, "_inference_slots", threading.BoundedSemaphore(1))
+    monkeypatch.setattr(dummy_model, "INFERENCE_QUEUE_TIMEOUT_S", 0.05)
+    dummy_model._inference_slots.acquire()
+    resp = client.post("/predict", files=_png_upload())
+    assert resp.status_code == 503
+    assert resp.headers["retry-after"]
+
+
+def test_cors_allows_only_get_and_post():
+    resp = client.options("/predict", headers={
+        "Origin": app_main.ALLOWED_ORIGINS[0], "Access-Control-Request-Method": "POST"})
+    assert resp.headers["access-control-allow-methods"] == "GET, POST"

@@ -8,8 +8,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
           cache: pip
@@ -20,7 +20,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           # CPU wheels: same versions as requirements.txt without the CUDA libraries
-          pip install torch==2.4.1 torchvision==0.19.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install torch==2.15.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements-dev.txt
       - name: Test (dummy model, no weight download)
-        run: pytest
+        run: make test

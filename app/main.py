@@ -7,8 +7,8 @@ Design notes
 - Missing torch: the model module is imported in a try/except behind
   TORCH_AVAILABLE. If torch/torchvision cannot be imported (ImportError, or
   OSError when a native library fails to load), the app still starts and the
-  model endpoints return 503 with the import error instead of the service
-  crash-looping. Configuration errors (e.g. MAX_IMAGE_SIDE=abc) are not
+  model endpoints return 503 instead of the service crash-looping. The
+  import error is logged, not returned to clients. Configuration errors (e.g. MAX_IMAGE_SIDE=abc) are not
   caught: they stop startup with a clear message.
 - Liveness vs readiness: /healthz says "process is up" (always 200),
   /readyz says "model is in memory" (503 until then). Point startup and
@@ -35,13 +35,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader
 from limits import parse_many
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
 from app import __version__
-from app.config import env_int, env_list
+from app.config import env_int, env_list, env_str
 from app.schemas import (
     ErrorResponse,
     HealthResponse,
@@ -72,21 +72,25 @@ except (ImportError, OSError) as e:
 
 
 def _unavailable_detail() -> str:
-    return f"Inference unavailable: the model stack failed to import ({MODEL_IMPORT_ERROR})"
+    return "Inference unavailable: the model stack failed to import; see the server logs"
 
 
 # ============================================================
 # Limits
 # ============================================================
 
-PREDICT_RATE_LIMIT = os.environ.get("PREDICT_RATE_LIMIT", "").strip() or "10/minute"
-INFO_RATE_LIMIT = os.environ.get("INFO_RATE_LIMIT", "").strip() or "60/minute"
+PREDICT_RATE_LIMIT = env_str("PREDICT_RATE_LIMIT", "10/minute")
+INFO_RATE_LIMIT = env_str("INFO_RATE_LIMIT", "60/minute")
 for _value in (PREDICT_RATE_LIMIT, INFO_RATE_LIMIT):
     parse_many(_value)  # malformed limit strings fail at startup, not per request
 
 # Decoding is bounded separately from inference: MAX_IMAGE_SIDE only applies
 # after the full-resolution image is in memory (about 3 bytes per pixel).
 MAX_IMAGE_PIXELS = env_int("MAX_IMAGE_PIXELS", 50_000_000)
+# Switch off Pillow's fixed decompression-bomb cap (~179 Mpx): the check below
+# uses the same header size, so MAX_IMAGE_PIXELS is the only limit and its
+# message is the one clients see.
+Image.MAX_IMAGE_PIXELS = None
 
 limiter = Limiter(key_func=get_remote_address)
 
@@ -156,12 +160,12 @@ app.add_middleware(
 
 
 # ============================================================
-# Probes — unauthenticated so platform health checks work
+# Probes: unauthenticated so platform health checks work
 # ============================================================
 
 @app.get("/healthz", response_model=HealthResponse, tags=["probes"])
 def healthz():
-    """Liveness probe. 200 whenever the process is up — never checks the model."""
+    """Liveness probe. 200 whenever the process is up, never checks the model."""
     return HealthResponse(status="ok")
 
 
@@ -176,7 +180,7 @@ def readyz():
     /predict in lazy mode, until the background load finishes with
     WARM_START=true."""
     if not TORCH_AVAILABLE:
-        detail = f"model stack unavailable ({MODEL_IMPORT_ERROR})"
+        detail = "model stack failed to import; see the server logs"
     elif not model_module.is_loaded():
         detail = model_module.not_ready_reason()
     else:
@@ -243,11 +247,11 @@ def predict(
 
     try:
         image = Image.open(file.file)  # reads the header only
-    except Image.DecompressionBombError:  # Pillow's own cap (~179 Mpx)
+    except Image.DecompressionBombError:  # only if a caller re-enables Pillow's cap
         raise HTTPException(413, "Image is too large to decode")
     except UnidentifiedImageError:
         raise HTTPException(400, "Uploaded file is not a recognisable image")
-    except Exception:  # noqa: BLE001
+    except Exception:  # broad on purpose: any decoder failure is a 400
         logger.warning("Could not open uploaded image", exc_info=True)
         raise HTTPException(400, "Could not read uploaded image")
 
@@ -257,18 +261,33 @@ def predict(
             413, f"Image is {width}x{height} pixels; the limit is "
                  f"MAX_IMAGE_PIXELS={MAX_IMAGE_PIXELS}")
 
+    if image.mode.startswith(("I", "F")):  # 16/32-bit integer and float modes
+        raise HTTPException(415, "Only 8-bit images are supported")
+
     try:
         image.load()
-    except Exception:  # noqa: BLE001
+        # Phone cameras store sensor-order pixels plus an EXIF rotation tag;
+        # segment the photo as viewers display it.
+        ImageOps.exif_transpose(image, in_place=True)
+    except Exception:  # broad on purpose: any decoder failure is a 400
         logger.warning("Could not decode uploaded image", exc_info=True)
         raise HTTPException(400, "Could not read uploaded image")
 
     try:
         model_module.get_model()  # the first call loads the model; keep it out of inference_ms
+    except Exception:  # broad on purpose: logged, and the next request retries
+        logger.exception("Model failed to load")
+        raise HTTPException(503, "Model failed to load; see the server logs")
+
+    try:
         start = time.perf_counter()
         result = model_module.predict(image, include_mask=include_mask)
         elapsed_ms = (time.perf_counter() - start) * 1000.0
-    except Exception:  # noqa: BLE001
+    except model_module.InferenceBusy:
+        raise HTTPException(
+            503, "All inference slots are busy; retry shortly",
+            headers={"Retry-After": "5"})
+    except Exception:  # broad on purpose: hide the text, log the traceback
         logger.exception("Inference failed")
         raise HTTPException(500, "Inference failed; see the server logs")
 

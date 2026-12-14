@@ -34,10 +34,10 @@ class PredictResponse(BaseModel):
     model_config = ConfigDict(protected_namespaces=())
 
     model_name: str
-    width: int = Field(description="Width of the image as processed (after any downscaling)")
-    height: int = Field(description="Height of the image as processed")
+    width: int = Field(description="Width of the image as processed (after EXIF orientation and any downscaling)")
+    height: int = Field(description="Height of the image as processed (after EXIF orientation and any downscaling)")
     class_histogram: Dict[str, float] = Field(
-        description="Fraction of pixels assigned to each detected class")
+        description="Fraction of pixels assigned to each detected class, rounded to 4 decimal places")
     mask_png_base64: Optional[str] = Field(
         default=None,
         description="Palettised PNG of the per-pixel class map, base64-encoded. "

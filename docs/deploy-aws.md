@@ -2,7 +2,11 @@
 
 Fargate runs containers without managing EC2 instances. The flow: push the
 image to ECR, define a task, run it behind an Application Load Balancer.
-Placeholder values throughout — substitute your account ID and region.
+Placeholder values throughout: substitute your account ID and region.
+
+Not deployed as part of this repo, and the images were not rebuilt for the
+torch 2.15 upgrade. Sizing and timing statements are estimates; measure them
+in your own account.
 
 ## Push to ECR
 
@@ -75,9 +79,11 @@ Logs (`awslogs`) and resolve `secrets`: attach the managed
 `AmazonECSTaskExecutionRolePolicy` and allow `secretsmanager:GetSecretValue`
 on the API-key secret.
 
-Sizing: 1 vCPU / 4 GB is a workable floor for DeepLabV3-ResNet50 on CPU;
-Fargate couples CPU and memory tiers, so going to 2 vCPU also buys you lower
-latency.
+Sizing (estimate): 1 vCPU / 4 GB is sized for one 1024 px request at a time
+(`MAX_CONCURRENT_INFERENCES` defaults to 1). Overlapping requests each need
+their own activation memory, so run more tasks rather than raising it unless
+you have measured the memory. A larger tier, such as 2 vCPU with 4 GB, should
+lower latency because torch parallelises convolutions across cores.
 
 ## Service + load balancer
 
@@ -94,26 +100,26 @@ latency.
   keeps `/readyz` at 503, so ECS replaces that task after the grace period.
 - Container-level health checks plus ALB checks are complementary: the former
   restarts wedged containers, the latter gates traffic. Keep the container
-  health check on `/healthz`; it answers a few seconds after start (the torch
-  import) in both modes, which the `startPeriod` above covers.
+  health check on `/healthz`; it answers once
+  the torch import finishes, in both modes, which the `startPeriod` above covers.
 
 ## Notes
 
 - **Secrets**: keep `API_KEY` in Secrets Manager (as above) or SSM Parameter
-  Store — never in the task definition JSON committed to git.
-- **Scaling**: target-tracking on `ALBRequestCountPerTarget` works well for
+  Store, never in the task definition JSON committed to git.
+- **Scaling**: target-tracking on `ALBRequestCountPerTarget` suits
   request-driven inference; CPU-based tracking lags bursty traffic.
 - **GPU**: Fargate has no GPUs. For GPU inference on AWS use ECS on EC2 with
   a `g5`/`g6` instance type and the `Dockerfile.gpu` image, or SageMaker
   real-time endpoints if you want managed autoscaling per model.
 - **Rate limits**: the limits key on the client IP. Behind the ALB, uvicorn
   sees the load balancer's address unless it trusts `X-Forwarded-For`, so all
-  clients share one bucket per task. ALB node addresses change, and uvicorn
-  0.24 accepts exact IPs or `*`, so the practical setting is
-  `FORWARDED_ALLOW_IPS=*` with the task's security group admitting only the
-  ALB. With `*` uvicorn uses the first `X-Forwarded-For` entry, which clients
-  can set, so put hard limits in AWS WAF (rate-based rules) if you need them.
+  clients share one bucket per task. ALB node addresses change within the
+  subnets the ALB uses, and uvicorn accepts networks in CIDR notation, so set
+  `FORWARDED_ALLOW_IPS` to the ALB subnets' CIDR ranges (preferred over `*`,
+  which trusts any sender) and let the task's security group admit only the
+  ALB. Put hard limits in AWS WAF (rate-based rules) if you need them.
 - **Cold starts**: Fargate task launch includes pulling the image, which is
-  several GB here (see the README on CUDA wheels); measure launch time in
+  large (the CPU image installs CPU-only torch wheels; the GPU image is larger); measure launch time in
   your account. Keep at least one task running for latency-sensitive
   workloads and rely on lazy loading only for the model itself.

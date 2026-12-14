@@ -4,14 +4,13 @@
 # Run:   docker run -p 8080:8080 cv-inference
 #
 # Notes:
-# - torch comes from PyPI. On linux/amd64 that is the CUDA build (plus
-#   nvidia-* wheels, several GB in total); on linux/arm64 it is CPU-only. For a
-#   smaller amd64 image install torch/torchvision from
-#   https://download.pytorch.org/whl/cpu (see README Limitations).
+# - torch and torchvision come from https://download.pytorch.org/whl/cpu (CPU
+#   wheels, no CUDA libraries), pinned to the versions in requirements.txt.
 # - Python 3.11, the version CI tests.
 # - Runs as a non-root user (required or recommended by most platforms).
-# - The model is loaded lazily on the first request; /healthz answers a few
-#   seconds after start (the torch import), before the model is loaded.
+# - The model is loaded lazily on the first request; /healthz answers once
+#   the torch import finishes, before the model is loaded.
+# - This image has not been rebuilt since the torch 2.15 upgrade.
 
 FROM python:3.11-slim
 
@@ -19,7 +18,10 @@ WORKDIR /app
 
 # Install dependencies first so the layer caches across code changes
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN TORCH=$(grep -E '^torch==' requirements.txt) \
+    && TV=$(grep -E '^torchvision==' requirements.txt) \
+    && pip install --no-cache-dir "$TORCH" "$TV" --index-url https://download.pytorch.org/whl/cpu \
+    && pip install --no-cache-dir -r requirements.txt
 
 # Copy application code
 COPY app/ ./app/
