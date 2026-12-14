@@ -193,8 +193,7 @@ Interactive API docs: http://localhost:8080/docs
 
 ### Local development (no Docker)
 
-Tested on Python 3.11 (CI and the CPU image). The pins have wheels for
-Python 3.10 to 3.12, none for 3.13 or newer.
+Tested on Python 3.11 (CI and the CPU image); other versions are not tested.
 
 ```bash
 python3.11 -m venv .venv && source .venv/bin/activate
@@ -229,10 +228,10 @@ figures in them are estimates.
    `.ckpt`, `.pth` or `.pt` file (mount it into the container) trained on the
    architecture named by `MODEL_NAME`. The checkpoint's head must have
    `NUM_CLASSES` outputs: 21 by default (the VOC head), so a checkpoint with
-   any other class count needs `NUM_CLASSES` set to match (at most 256). Set
-   `CLASS_NAMES` (unique names), optionally, `CLASS_NAMES` (comma-separated)
-   for the labels the API reports; without `CLASS_NAMES`, 21 classes are
-   reported with the VOC names and other counts as `"0"`, `"1"`, ...
+   any other class count needs `NUM_CLASSES` set to match (at most 256).
+   Optionally set `CLASS_NAMES` (comma-separated, unique) for the labels the
+   API reports; without it, 21 classes are reported with the VOC names and
+   other counts as `"0"`, `"1"`, ...
    Auxiliary-head tensors from training are ignored. No code changes, but
    the preprocessing assumes 8-bit RGB with ImageNet mean and standard
    deviation; a checkpoint trained otherwise needs a change in `_preprocess()`.
