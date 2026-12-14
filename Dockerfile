@@ -10,7 +10,6 @@
 # - Runs as a non-root user (required or recommended by most platforms).
 # - The model is loaded lazily on the first request; /healthz answers once
 #   the torch import finishes, before the model is loaded.
-# - This image has not been rebuilt since the torch 2.15 upgrade.
 
 FROM python:3.11-slim
 

@@ -13,10 +13,10 @@ torchvision on the subset of COCO that contains those categories.
 - Tests: 63, CPU only, no downloads (see [Tests](#tests)).
 - Probes: `/healthz` (liveness) and `/readyz` (readiness, 503 until the model
   is loaded).
-- Not measured here: segmentation accuracy, latency and memory in the
-  containers. The pretrained download path and both cloud deployments are
-  untested, and the Docker images were not rebuilt in the commit that
-  upgraded torch to 2.15.
+- Not measured here: segmentation accuracy and latency benchmarks. The CPU
+  image was built and run after the torch 2.15 upgrade (see
+  [Reproducing the results](#reproducing-the-results)). The GPU image, the
+  first-request weight download and both cloud deployments are untested.
 
 ## What it does
 
@@ -137,7 +137,7 @@ to exactly 1.
 ## Tests
 
 ```bash
-make test        # 63 tests, about 20 s on 3 CPU threads
+make test        # 63 tests, about 20 to 65 s on 3 CPU threads
 ```
 
 `make test` sets `REQUIRE_MODEL_STACK=1`, so a broken torch install fails
@@ -156,16 +156,37 @@ Python 3.11, macOS arm64): `63 passed`; raw output in
 
 ## Quick start
 
+Prerequisites: Python 3.11 (the version CI tests; others are untested) and
+`make` for the tests; Docker with Compose v2 for the container. Tested on
+macOS arm64 (Apple M3 Pro). About 3 GB of disk for the venv and the CPU image
+(1.1 GB), 3 GB of RAM for the container, no GPU, no credentials.
+
+Tests, from `git clone` to a passing `make test`:
+
 ```bash
 git clone https://github.com/david-jeczmionek/cv-inference-deploy.git
 cd cv-inference-deploy
+python3.11 -m venv .venv && source .venv/bin/activate
+make install        # about 1.5 min: downloads torch and torchvision from PyPI
+make test           # 63 passed
+```
+
+The service in Docker (needs internet for the 160 MB weights on the first
+prediction):
+
+```bash
 cp .env.example .env        # optional; every entry in it is empty or commented out
-docker compose up --build
+docker compose up --build -d    # port 8080 must be free
 ```
 
 The API answers `/healthz` once the torch import finishes; the pretrained
 weights (about 160 MB) are downloaded and loaded on the first prediction
-request. Replace `sample.jpg` below with any photo.
+request. Replace `sample.jpg` below with any photo, or create a synthetic one
+(it segments as all background, which still exercises the whole path):
+
+```bash
+python3 -c "from PIL import Image, ImageDraw; im = Image.new('RGB', (640, 480), (120, 160, 200)); ImageDraw.Draw(im).ellipse((200, 100, 440, 400), fill=(200, 150, 120)); im.save('sample.jpg')"
+```
 
 ```bash
 # Liveness
@@ -182,24 +203,40 @@ curl -X POST "http://localhost:8080/predict" \
 curl -s -X POST "http://localhost:8080/predict?include_mask=true" -F file=@sample.jpg \
   | python3 -c "import sys,json,base64; open('mask.png','wb').write(base64.b64decode(json.load(sys.stdin)['mask_png_base64']))"
 
-# With auth enabled (API_KEY set in .env): load .env into this shell first
+# With auth enabled (set API_KEY=<your key> in .env, then docker compose up -d --force-recreate):
+# load .env into this shell first
 set -a; . ./.env; set +a
 curl -X POST "http://localhost:8080/predict" \
   -H "X-API-Key: $API_KEY" \
   -F "file=@sample.jpg"
+
+docker compose down         # stop and remove the container
 ```
 
 Interactive API docs: http://localhost:8080/docs
+
+### Reproducing the results
+
+This repo has no accuracy or benchmark numbers. The claims it makes are the
+test count, the probe and auth behaviour, and the container smoke run.
+
+| Claim | Command | Time (M3 Pro, 3 threads) | Needs |
+| ----- | ------- | ------------------------ | ----- |
+| 63 tests pass ([results/pytest.txt](results/pytest.txt)) | `make test` | 20 to 65 s of test time; a first run on a cold machine took about 4 min in total | Python 3.11 venv, PyPI access |
+| CPU image builds | `docker compose build` | about 1.5 min for the dependency layer with a warm base image | Docker, PyPI and download.pytorch.org |
+| `/healthz` 200, `/readyz` 503 then 200 after the first predict, 401 without the key and 200 with it | the `curl` commands above | first `/predict` about 7 s at 640 x 480 with 3 CPUs (single run, not a benchmark) | the 160 MB weights, or any `WEIGHTS_PATH` checkpoint |
+| Memory about 0.5 GiB after one 640 x 480 prediction | `docker stats --no-stream` | single reading, not a benchmark | as above |
+
+Not run: the GPU image (`Dockerfile.gpu`, needs an NVIDIA GPU), the cloud
+deployments, and the weight download itself (the runs above used a local copy
+of the same checkpoint mounted into the container).
 
 ### Local development (no Docker)
 
 Tested on Python 3.11 (CI and the CPU image); other versions are not tested.
 
 ```bash
-python3.11 -m venv .venv && source .venv/bin/activate
-make install                             # runtime deps + pytest/httpx2
-make test                                # no weight download
-make run                                 # uvicorn on port 8080
+make run                                 # uvicorn on port 8080, after the venv steps above
 ```
 
 On Linux x86_64, PyPI's torch is the CUDA build (several GB). CI and the CPU
@@ -217,55 +254,14 @@ These guides are written from the platforms' documentation; the template has
 not been deployed to either platform as part of this repo, and the sizing
 figures in them are estimates.
 
-## Swap in your own model
+## Swap in your own model and configuration
 
-`app/model.py` is the extension point for code changes.
-
-1. **Different torchvision model**: set `MODEL_NAME` to any
-   `torchvision.models.segmentation` factory (`fcn_resnet50`,
-   `lraspp_mobilenet_v3_large`, ...). No code changes.
-2. **Your own fine-tuned torchvision weights**: set `WEIGHTS_PATH` to a
-   `.ckpt`, `.pth` or `.pt` file (mount it into the container) trained on the
-   architecture named by `MODEL_NAME`. The checkpoint's head must have
-   `NUM_CLASSES` outputs: 21 by default (the VOC head), so a checkpoint with
-   any other class count needs `NUM_CLASSES` set to match (at most 256).
-   Optionally set `CLASS_NAMES` (comma-separated, unique) for the labels the
-   API reports; without it, 21 classes are reported with the VOC names and
-   other counts as `"0"`, `"1"`, ...
-   Auxiliary-head tensors from training are ignored. No code changes, but
-   the preprocessing assumes 8-bit RGB with ImageNet mean and standard
-   deviation; a checkpoint trained otherwise needs a change in `_preprocess()`.
-3. **A different architecture entirely**: replace the factory call inside
-   `get_model()` with your own model class, and adjust `predict()` /
-   `_preprocess()` for your input pipeline and output head (classification,
-   detection, ...). Set `CLASS_NAMES` (or edit `VOC_CLASSES`) for your label
-   set, and update `app/schemas.py` if the response shape changes. Probes,
-   auth, rate limits and the Docker files carry over unchanged; the predict
-   tests need a dummy model with your output format.
-
-## Configuration
-
-All settings are optional; an empty value means the default (except
-`FORWARDED_ALLOW_IPS`, which uvicorn reads: an empty value trusts no proxy),
-and a malformed value stops startup with an error.
-
-| Variable              | Default                | Purpose                                              |
-| --------------------- | ---------------------- | ---------------------------------------------------- |
-| `API_KEY`             | *(empty = auth off)*   | Required value of the `X-API-Key` header             |
-| `ALLOWED_ORIGINS`     | localhost dev ports    | Comma-separated CORS allowlist                       |
-| `MODEL_NAME`          | `deeplabv3_resnet50`   | torchvision segmentation factory name                |
-| `WEIGHTS_PATH`        | *(empty = pretrained)* | Path to custom `.ckpt`/`.pth`/`.pt` weights          |
-| `NUM_CLASSES`         | `21`                   | Output classes of the custom checkpoint              |
-| `CLASS_NAMES`         | VOC names for 21       | Comma-separated labels reported by the API           |
-| `WARM_START`          | *(empty = lazy)*       | `true` to start loading the model at startup         |
-| `MAX_CONCURRENT_INFERENCES` | `1`              | Simultaneous forward passes per process              |
-| `INFERENCE_QUEUE_TIMEOUT_S` | `30`             | Seconds a request waits for a slot before a 503      |
-| `TORCH_NUM_THREADS`   | *(torch default)*      | Cap on torch CPU threads                             |
-| `MAX_IMAGE_SIDE`      | `1024`                 | Longest side (px) used for inference                 |
-| `MAX_IMAGE_PIXELS`    | `50000000` (50 million) | Larger uploads are rejected with 413 before decoding |
-| `PREDICT_RATE_LIMIT`  | `10/minute`            | Per-client-IP limit on `/predict`                    |
-| `INFO_RATE_LIMIT`     | `60/minute`            | Per-client-IP limit on `/model/info`                 |
-| `FORWARDED_ALLOW_IPS` | `127.0.0.1`            | Proxies whose `X-Forwarded-For` uvicorn trusts (read by uvicorn; leave unset, not empty) |
+`MODEL_NAME` selects any `torchvision.models.segmentation` factory, and
+`WEIGHTS_PATH` loads your own `.ckpt`, `.pth` or `.pt` fine-tuned weights
+(set `NUM_CLASSES` and `CLASS_NAMES` to match). Every setting is an optional
+environment variable; a malformed value stops startup. The full recipe for
+custom models and the table of all variables with defaults are in
+[docs/customisation.md](docs/customisation.md); `.env.example` lists them too.
 
 ## Repository layout
 
@@ -275,7 +271,7 @@ app/model.py          lazy model singleton, weight loading, pre/post-processing
 app/config.py         environment-variable parsing
 app/schemas.py        pydantic response models
 tests/test_api.py     API, config and checkpoint tests (CPU, no downloads)
-docs/                 Cloud Run and ECS Fargate deployment notes
+docs/                 deployment notes (Cloud Run, ECS Fargate), customisation and settings
 results/pytest.txt    output of the last full test run
 Dockerfile            CPU image (python:3.11-slim, CPU torch wheels, non-root)
 Dockerfile.gpu        GPU image (pytorch/pytorch CUDA runtime base)
@@ -289,9 +285,9 @@ requirements-dev.txt  runtime + test dependencies
 
 ## Limitations
 
-- CI runs the tests only. It does not build either Docker image, and neither
-  image was rebuilt after the torch 2.15 upgrade. The GPU image has not been
-  built or run for this repo.
+- CI runs the tests only. It does not build either Docker image. The CPU
+  image was built and run locally after the torch 2.15 upgrade; the GPU image
+  has not been built or run for this repo (no NVIDIA GPU available).
 - The rate limiter keeps counts in process memory and keys on the client IP.
   Each instance counts separately, and behind a load balancer uvicorn only
   trusts `X-Forwarded-For` from 127.0.0.1 by default, so all clients share one
@@ -307,7 +303,7 @@ requirements-dev.txt  runtime + test dependencies
 - Concurrent requests each run a full forward pass and hold their own
   activation memory. `MAX_CONCURRENT_INFERENCES` (default 1) bounds this per
   process; there is no queue beyond waiting for a slot. Memory and latency
-  per request were not measured in the containers.
+  per request were not benchmarked; the only reading is in the table above.
 - With the default weights every new instance downloads about 160 MB from
   download.pytorch.org on its first request and needs outbound internet.
   Mount weights and set `WEIGHTS_PATH` to avoid this.
