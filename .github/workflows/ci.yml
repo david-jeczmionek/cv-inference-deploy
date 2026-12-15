@@ -22,5 +22,7 @@ jobs:
           # CPU wheels: same versions as requirements.txt without the CUDA libraries
           pip install torch==2.15.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements-dev.txt
+      - name: Lint
+        run: make lint
       - name: Test (dummy model, no weight download)
         run: make test

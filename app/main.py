@@ -8,8 +8,9 @@ Design notes
   TORCH_AVAILABLE. If torch/torchvision cannot be imported (ImportError, or
   OSError when a native library fails to load), the app still starts and the
   model endpoints return 503 instead of the service crash-looping. The
-  import error is logged, not returned to clients. Configuration errors (e.g. MAX_IMAGE_SIDE=abc) are not
-  caught: they stop startup with a clear message.
+  import error is logged, not returned to clients. Configuration errors
+  (e.g. MAX_IMAGE_SIDE=abc) are not caught: they stop startup with a clear
+  message.
 - Liveness vs readiness: /healthz says "process is up" (always 200),
   /readyz says "model is in memory" (503 until then). Point startup and
   liveness probes at /healthz. Gate traffic on /readyz only with
@@ -28,7 +29,6 @@ import os
 import secrets
 import time
 from contextlib import asynccontextmanager
-from typing import Optional
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -61,9 +61,10 @@ logger = logging.getLogger("cv-inference")
 # ============================================================
 
 TORCH_AVAILABLE = False
-MODEL_IMPORT_ERROR: Optional[str] = None
+MODEL_IMPORT_ERROR: str | None = None
 try:
     from app import model as model_module
+
     TORCH_AVAILABLE = True
 except (ImportError, OSError) as e:
     model_module = None
@@ -72,6 +73,7 @@ except (ImportError, OSError) as e:
 
 
 def _unavailable_detail() -> str:
+    """Client-facing 503 text; the import error itself stays in the server log."""
     return "Inference unavailable: the model stack failed to import; see the server logs"
 
 
@@ -101,7 +103,7 @@ limiter = Limiter(key_func=get_remote_address)
 _api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 
-async def verify_api_key(api_key: Optional[str] = Depends(_api_key_header)):
+async def verify_api_key(api_key: str | None = Depends(_api_key_header)) -> None:
     """Enforce X-API-Key when API_KEY is configured; allow all otherwise.
 
     Reading the env var per-request (rather than at import time) keeps the
@@ -119,6 +121,7 @@ async def verify_api_key(api_key: Optional[str] = Depends(_api_key_header)):
 # ============================================================
 # App + middleware
 # ============================================================
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -148,8 +151,7 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 # CORS: explicit allowlist from the environment. Defaults cover local
 # development only; set ALLOWED_ORIGINS (comma-separated) in production.
-ALLOWED_ORIGINS = env_list("ALLOWED_ORIGINS") or [
-    "http://localhost:5173", "http://localhost:3000"]
+ALLOWED_ORIGINS = env_list("ALLOWED_ORIGINS") or ["http://localhost:5173", "http://localhost:3000"]
 
 app.add_middleware(
     CORSMiddleware,
@@ -163,8 +165,9 @@ app.add_middleware(
 # Probes: unauthenticated so platform health checks work
 # ============================================================
 
+
 @app.get("/healthz", response_model=HealthResponse, tags=["probes"])
-def healthz():
+def healthz() -> HealthResponse:
     """Liveness probe. 200 whenever the process is up, never checks the model."""
     return HealthResponse(status="ok")
 
@@ -196,6 +199,7 @@ def readyz():
 # Model info
 # ============================================================
 
+
 @app.get(
     "/model/info",
     response_model=ModelInfoResponse,
@@ -205,6 +209,7 @@ def readyz():
 )
 @limiter.limit(INFO_RATE_LIMIT)
 def get_model_info(request: Request):
+    # No docstring: it would change the OpenAPI description of this route.
     if not TORCH_AVAILABLE:
         raise HTTPException(503, _unavailable_detail())
     return ModelInfoResponse(**model_module.model_info())
@@ -213,6 +218,7 @@ def get_model_info(request: Request):
 # ============================================================
 # Prediction
 # ============================================================
+
 
 @app.post(
     "/predict",
@@ -231,8 +237,7 @@ def get_model_info(request: Request):
 def predict(
     request: Request,
     file: UploadFile = File(..., description="Image file (PNG/JPEG/WebP...)"),
-    include_mask: bool = Query(
-        False, description="Include the per-pixel class mask as base64 PNG"),
+    include_mask: bool = Query(False, description="Include the per-pixel class mask as base64 PNG"),
 ):
     """Segment an uploaded image.
 
@@ -248,18 +253,19 @@ def predict(
     try:
         image = Image.open(file.file)  # reads the header only
     except Image.DecompressionBombError:  # only if a caller re-enables Pillow's cap
-        raise HTTPException(413, "Image is too large to decode")
+        raise HTTPException(413, "Image is too large to decode") from None
     except UnidentifiedImageError:
-        raise HTTPException(400, "Uploaded file is not a recognisable image")
+        raise HTTPException(400, "Uploaded file is not a recognisable image") from None
     except Exception:  # broad on purpose: any decoder failure is a 400
         logger.warning("Could not open uploaded image", exc_info=True)
-        raise HTTPException(400, "Could not read uploaded image")
+        raise HTTPException(400, "Could not read uploaded image") from None
 
     width, height = image.size
     if width * height > MAX_IMAGE_PIXELS:
         raise HTTPException(
-            413, f"Image is {width}x{height} pixels; the limit is "
-                 f"MAX_IMAGE_PIXELS={MAX_IMAGE_PIXELS}")
+            413,
+            f"Image is {width}x{height} pixels; the limit is MAX_IMAGE_PIXELS={MAX_IMAGE_PIXELS}",
+        )
 
     if image.mode.startswith(("I", "F")):  # 16/32-bit integer and float modes
         raise HTTPException(415, "Only 8-bit images are supported")
@@ -271,13 +277,13 @@ def predict(
         ImageOps.exif_transpose(image, in_place=True)
     except Exception:  # broad on purpose: any decoder failure is a 400
         logger.warning("Could not decode uploaded image", exc_info=True)
-        raise HTTPException(400, "Could not read uploaded image")
+        raise HTTPException(400, "Could not read uploaded image") from None
 
     try:
         model_module.get_model()  # the first call loads the model; keep it out of inference_ms
     except Exception:  # broad on purpose: logged, and the next request retries
         logger.exception("Model failed to load")
-        raise HTTPException(503, "Model failed to load; see the server logs")
+        raise HTTPException(503, "Model failed to load; see the server logs") from None
 
     try:
         start = time.perf_counter()
@@ -285,11 +291,11 @@ def predict(
         elapsed_ms = (time.perf_counter() - start) * 1000.0
     except model_module.InferenceBusy:
         raise HTTPException(
-            503, "All inference slots are busy; retry shortly",
-            headers={"Retry-After": "5"})
+            503, "All inference slots are busy; retry shortly", headers={"Retry-After": "5"}
+        ) from None
     except Exception:  # broad on purpose: hide the text, log the traceback
         logger.exception("Inference failed")
-        raise HTTPException(500, "Inference failed; see the server logs")
+        raise HTTPException(500, "Inference failed; see the server logs") from None
 
     return PredictResponse(
         model_name=model_module.model_info()["model_name"],

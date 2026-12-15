@@ -24,10 +24,9 @@ import base64
 import inspect
 import io
 import logging
-import os
 import threading
+from collections.abc import Callable
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -41,10 +40,28 @@ logger = logging.getLogger("cv-inference")
 # Labels of torchvision's pretrained segmentation weights (deeplabv3_*, fcn_*,
 # lraspp_*): background plus the 20 Pascal VOC categories. torchvision trained
 # them on the subset of COCO that contains those categories.
-VOC_CLASSES: List[str] = [
-    "background", "aeroplane", "bicycle", "bird", "boat", "bottle", "bus",
-    "car", "cat", "chair", "cow", "diningtable", "dog", "horse", "motorbike",
-    "person", "pottedplant", "sheep", "sofa", "train", "tvmonitor",
+VOC_CLASSES: list[str] = [
+    "background",
+    "aeroplane",
+    "bicycle",
+    "bird",
+    "boat",
+    "bottle",
+    "bus",
+    "car",
+    "cat",
+    "chair",
+    "cow",
+    "diningtable",
+    "dog",
+    "horse",
+    "motorbike",
+    "person",
+    "pottedplant",
+    "sheep",
+    "sofa",
+    "train",
+    "tvmonitor",
 ]
 
 # ImageNet normalisation used by torchvision pretrained backbones.
@@ -56,6 +73,8 @@ _IMAGENET_STD = [0.229, 0.224, 0.225]
 MAX_SIDE = env_int("MAX_IMAGE_SIDE", 1024)
 
 DEFAULT_MODEL_NAME = "deeplabv3_resnet50"
+# The mask PNG stores one class index per 8-bit pixel.
+MAX_MASK_CLASSES = 256
 WEIGHT_SUFFIXES = (".ckpt", ".pth", ".pt")
 
 # Optional cap on torch's intra-op threads. Unset keeps torch's default, which
@@ -76,10 +95,11 @@ class InferenceBusy(RuntimeError):
 
 
 def model_name() -> str:
+    """Name of the torchvision segmentation factory to serve (MODEL_NAME)."""
     return env_str("MODEL_NAME", DEFAULT_MODEL_NAME)
 
 
-def _resolve_factory(name: str):
+def _resolve_factory(name: str) -> Callable[..., torch.nn.Module]:
     """Return the torchvision segmentation factory called ``name``.
 
     A plain getattr would also accept classes (``DeepLabV3``) and submodules
@@ -88,26 +108,31 @@ def _resolve_factory(name: str):
     """
     factory = getattr(segmentation_models, name, None)
     if name.startswith("_") or not inspect.isfunction(factory):
-        valid = sorted(n for n in dir(segmentation_models)
-                       if not n.startswith("_")
-                       and inspect.isfunction(getattr(segmentation_models, n)))
+        valid = sorted(
+            n
+            for n in dir(segmentation_models)
+            if not n.startswith("_") and inspect.isfunction(getattr(segmentation_models, n))
+        )
         raise ValueError(
-            f"Unknown torchvision segmentation model: {name!r}. Valid names: "
-            f"{', '.join(valid)}")
+            f"Unknown torchvision segmentation model: {name!r}. Valid names: {', '.join(valid)}"
+        )
     return factory
 
 
 def _check_weights_path(weights_path: str) -> None:
+    """Fail early when WEIGHTS_PATH is set but missing or has an unsupported suffix."""
     if weights_path:
         path = Path(weights_path)
         if not path.is_file():
             raise FileNotFoundError(f"WEIGHTS_PATH does not exist: {path}")
         if path.suffix not in WEIGHT_SUFFIXES:
-            raise ValueError(f"Unsupported weight format: {path.suffix} "
-                             f"(expected one of {', '.join(WEIGHT_SUFFIXES)})")
+            raise ValueError(
+                f"Unsupported weight format: {path.suffix} "
+                f"(expected one of {', '.join(WEIGHT_SUFFIXES)})"
+            )
 
 
-def _class_names() -> List[str]:
+def _class_names() -> list[str]:
     """Label list of the served model, from NUM_CLASSES / CLASS_NAMES.
 
     A fine-tuned checkpoint usually has its own label set, so the head size
@@ -118,10 +143,11 @@ def _class_names() -> List[str]:
     names = env_list("CLASS_NAMES")
     num_classes = env_int("NUM_CLASSES", len(names) or len(VOC_CLASSES))
     if names and len(names) != num_classes:
+        raise ValueError(f"CLASS_NAMES has {len(names)} entries but NUM_CLASSES is {num_classes}")
+    if num_classes > MAX_MASK_CLASSES:
         raise ValueError(
-            f"CLASS_NAMES has {len(names)} entries but NUM_CLASSES is {num_classes}")
-    if num_classes > 256:
-        raise ValueError(f"NUM_CLASSES is {num_classes}; the mask PNG is 8-bit, so at most 256")
+            f"NUM_CLASSES is {num_classes}; the mask PNG is 8-bit, so at most {MAX_MASK_CLASSES}"
+        )
     if names:
         if len(set(names)) != len(names):
             raise ValueError("CLASS_NAMES contains duplicate names; the histogram is keyed by name")
@@ -131,7 +157,7 @@ def _class_names() -> List[str]:
     return [str(i) for i in range(num_classes)]
 
 
-CLASS_NAMES: List[str] = _class_names()
+CLASS_NAMES: list[str] = _class_names()
 
 # A bad MODEL_NAME, WEIGHTS_PATH or WARM_START stops startup, in lazy mode too.
 _resolve_factory(model_name())
@@ -142,13 +168,13 @@ env_bool("WARM_START")
 # Lazy singleton state
 # ============================================================
 
-_model: Optional[torch.nn.Module] = None
-_device: Optional[torch.device] = None
-_model_name: Optional[str] = None
+_model: torch.nn.Module | None = None
+_device: torch.device | None = None
+_model_name: str | None = None
 _lock = threading.Lock()
-_warm_thread: Optional[threading.Thread] = None
+_warm_thread: threading.Thread | None = None
 _warm_failed = False
-_load_error: Optional[str] = None
+_load_error: str | None = None
 
 
 def select_device() -> torch.device:
@@ -161,8 +187,9 @@ def select_device() -> torch.device:
     return torch.device("cpu")
 
 
-def load_weights(model: torch.nn.Module, weights_path: str,
-                 device: torch.device) -> torch.nn.Module:
+def load_weights(
+    model: torch.nn.Module, weights_path: str, device: torch.device
+) -> torch.nn.Module:
     """Load weights from a .ckpt (PyTorch Lightning) or .pth file.
 
     Lightning checkpoints wrap the state dict under a "state_dict" key and
@@ -202,17 +229,17 @@ def load_weights(model: torch.nn.Module, weights_path: str,
     if path.suffix == ".ckpt":
         # Strip the LightningModule attribute prefix if present
         state_dict = {
-            (k[len("model."):] if k.startswith("model.") else k): v
-            for k, v in state_dict.items()
+            (k[len("model.") :] if k.startswith("model.") else k): v for k, v in state_dict.items()
         }
 
     model_keys = set(model.state_dict())
-    aux_keys = {k for k in state_dict
-                if k.startswith("aux_classifier.") and k not in model_keys}
+    aux_keys = {k for k in state_dict if k.startswith("aux_classifier.") and k not in model_keys}
     if aux_keys:
         state_dict = {k: v for k, v in state_dict.items() if k not in aux_keys}
-        logger.info("Ignoring %d aux_classifier.* tensors (auxiliary training "
-                    "head, not used at inference)", len(aux_keys))
+        logger.info(
+            "Ignoring %d aux_classifier.* tensors (auxiliary training head, not used at inference)",
+            len(aux_keys),
+        )
 
     model.load_state_dict(state_dict)
     logger.info("Loaded custom weights from %s", path)
@@ -247,8 +274,7 @@ def _load_model() -> torch.nn.Module:
     if weights_path:
         # Custom fine-tuned weights: build the architecture with the
         # checkpoint's head size and no pretrained weights, then load.
-        model = factory(weights=None, weights_backbone=None,
-                        num_classes=len(CLASS_NAMES))
+        model = factory(weights=None, weights_backbone=None, num_classes=len(CLASS_NAMES))
         model = load_weights(model, weights_path, device)
     else:
         # Demo default: public pretrained torchvision checkpoint.
@@ -256,7 +282,8 @@ def _load_model() -> torch.nn.Module:
             raise ValueError(
                 f"NUM_CLASSES/CLASS_NAMES give {len(CLASS_NAMES)} classes, but "
                 f"the pretrained weights have {len(VOC_CLASSES)}; set "
-                "WEIGHTS_PATH to serve a checkpoint with a different head.")
+                "WEIGHTS_PATH to serve a checkpoint with a different head."
+            )
         model = factory(weights="DEFAULT")
         # The auxiliary head is training-only but torchvision still runs it
         # on every eval forward pass.
@@ -275,10 +302,11 @@ def _load_model() -> torch.nn.Module:
 
 
 def is_loaded() -> bool:
+    """True once the model is in memory."""
     return _model is not None
 
 
-def model_info() -> Dict:
+def model_info() -> dict:
     return {
         "model_name": _model_name or model_name(),
         "loaded": is_loaded(),
@@ -290,6 +318,7 @@ def model_info() -> Dict:
 
 
 def warm_start_requested() -> bool:
+    """True when WARM_START asks for a background load at startup."""
     return env_bool("WARM_START")
 
 
@@ -310,8 +339,7 @@ def start_background_load() -> threading.Thread:
             get_model()
         except Exception:  # broad on purpose: log it; /predict retries the load
             _warm_failed = True
-            logger.exception(
-                "Warm start failed; the model will load on the first /predict instead")
+            logger.exception("Warm start failed; the model will load on the first /predict instead")
 
     _warm_thread = threading.Thread(target=_load, name="warm-start", daemon=True)
     _warm_thread.start()
@@ -333,25 +361,26 @@ def not_ready_reason() -> str:
 # Inference
 # ============================================================
 
-def _preprocess(image: Image.Image) -> Tuple[torch.Tensor, Tuple[int, int]]:
+
+def _preprocess(image: Image.Image) -> tuple[torch.Tensor, tuple[int, int]]:
     """RGB-convert, bound size, normalise to an NCHW float tensor."""
     image = image.convert("RGB")
     w, h = image.size
     if max(w, h) > MAX_SIDE:
         scale = MAX_SIDE / max(w, h)
-        image = image.resize((max(1, int(w * scale)), max(1, int(h * scale))),
-                             Image.BILINEAR)
+        image = image.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.BILINEAR)
     arr = np.asarray(image, dtype=np.float32) / 255.0
-    arr = (arr - np.array(_IMAGENET_MEAN, dtype=np.float32)) \
-        / np.array(_IMAGENET_STD, dtype=np.float32)
+    arr = (arr - np.array(_IMAGENET_MEAN, dtype=np.float32)) / np.array(
+        _IMAGENET_STD, dtype=np.float32
+    )
     tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
     return tensor, image.size
 
 
-def _voc_palette() -> List[int]:
+def _voc_palette() -> list[int]:
     """Pascal VOC devkit colour map: class 0 is black, neighbours differ clearly."""
-    palette: List[int] = []
-    for i in range(256):
+    palette: list[int] = []
+    for i in range(MAX_MASK_CLASSES):
         r = g = b = 0
         c = i
         for j in range(8):
@@ -373,7 +402,7 @@ def _mask_to_png_base64(class_map: np.ndarray) -> str:
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def predict(image: Image.Image, include_mask: bool = False) -> Dict:
+def predict(image: Image.Image, include_mask: bool = False) -> dict:
     """Run segmentation on a PIL image, at most MAX_CONCURRENT_INFERENCES at a time.
 
     Raises InferenceBusy when no slot frees up within INFERENCE_QUEUE_TIMEOUT_S.
@@ -387,7 +416,7 @@ def predict(image: Image.Image, include_mask: bool = False) -> Dict:
 
 
 @torch.inference_mode()
-def _predict(image: Image.Image, include_mask: bool) -> Dict:
+def _predict(image: Image.Image, include_mask: bool) -> dict:
     """Run segmentation on a PIL image.
 
     Returns a dict with the class histogram (fraction of pixels per detected
@@ -398,7 +427,7 @@ def _predict(image: Image.Image, include_mask: bool) -> Dict:
     tensor, (w, h) = _preprocess(image)
     tensor = tensor.to(_device)
 
-    output = model(tensor)["out"]           # [1, C, H, W] logits
+    output = model(tensor)["out"]  # [1, C, H, W] logits
     class_map = output.argmax(dim=1).squeeze(0).cpu().numpy()  # [H, W]
 
     total = class_map.size

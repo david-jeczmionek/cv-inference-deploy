@@ -53,6 +53,7 @@ def test_model_stack_importable_when_required():
 # Configuration parsing
 # ============================================================
 
+
 def test_env_int_empty_means_default(monkeypatch):
     monkeypatch.setenv("SOME_INT", "")
     assert env_int("SOME_INT", 1024) == 1024
@@ -74,8 +75,14 @@ def test_env_str_and_env_bool(monkeypatch):
     assert env_str("S", "d") == "x"
     monkeypatch.setenv("S", "")
     assert env_str("S", "d") == "d"
-    for raw, want in [("1", True), ("TRUE", True), ("on", True), ("0", False),
-                      ("no", False), ("", False)]:
+    for raw, want in [
+        ("1", True),
+        ("TRUE", True),
+        ("on", True),
+        ("0", False),
+        ("no", False),
+        ("", False),
+    ]:
         monkeypatch.setenv("B", raw)
         assert env_bool("B") is want
     monkeypatch.setenv("B", "treu")
@@ -116,8 +123,14 @@ def test_copied_env_example_keeps_inference_enabled():
         "    sys.exit('malformed MAX_IMAGE_SIDE was swallowed')\n"
     )
     env = {**os.environ, "MAX_IMAGE_SIDE": "", "OMP_NUM_THREADS": "1"}
-    proc = subprocess.run([sys.executable, "-c", script], cwd=REPO_ROOT, env=env,
-                          capture_output=True, text=True, timeout=120)
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
     assert proc.returncode == 0, proc.stderr
     assert "MAX_IMAGE_SIDE must be an integer" in proc.stdout
 
@@ -142,6 +155,7 @@ def test_class_names_from_env(monkeypatch):
 # Liveness / readiness
 # ============================================================
 
+
 def test_healthz_always_200():
     resp = client.get("/healthz")
     assert resp.status_code == 200
@@ -151,6 +165,7 @@ def test_healthz_always_200():
 def test_readyz_503_before_model_loaded(monkeypatch):
     if app_main.TORCH_AVAILABLE:
         from app import model as model_module
+
         monkeypatch.setattr(model_module, "_model", None)
     resp = client.get("/readyz")
     assert resp.status_code == 503
@@ -163,6 +178,7 @@ def test_readyz_503_before_model_loaded(monkeypatch):
 # ============================================================
 # Auth
 # ============================================================
+
 
 def test_model_info_401_when_api_key_set_and_header_missing(monkeypatch):
     monkeypatch.setenv("API_KEY", "test-secret")
@@ -194,8 +210,10 @@ def test_model_info_ok_in_dev_mode_without_key():
 # Predict (with an injected dummy model — no weight download)
 # ============================================================
 
+
 def _make_test_image(width=32, height=24) -> bytes:
     from PIL import Image
+
     img = Image.new("RGB", (width, height), color=(120, 180, 60))
     buf = io.BytesIO()
     img.save(buf, format="PNG")
@@ -226,6 +244,7 @@ def dummy_model(monkeypatch):
     if not app_main.TORCH_AVAILABLE:
         pytest.skip("torch/torchvision not installed: model stack unavailable")
     import torch
+
     from app import model as model_module
 
     monkeypatch.setattr(model_module, "_model", _dummy_seg(len(model_module.CLASS_NAMES)))
@@ -259,7 +278,7 @@ def test_predict_with_mask(dummy_model):
     mask = Image.open(io.BytesIO(base64.b64decode(resp.json()["mask_png_base64"])))
     assert mask.format == "PNG" and mask.mode == "P"
     assert mask.size == (32, 24)
-    assert np.all(np.asarray(mask) == 0)      # class index 0 = background
+    assert np.all(np.asarray(mask) == 0)  # class index 0 = background
 
 
 def test_predict_downscales_to_max_side(dummy_model):
@@ -299,8 +318,7 @@ def test_predict_rate_limited(dummy_model):
     from limits import parse_many
 
     allowed = parse_many(app_main.PREDICT_RATE_LIMIT)[0].amount
-    codes = [client.post("/predict", files=_png_upload()).status_code
-             for _ in range(allowed + 1)]
+    codes = [client.post("/predict", files=_png_upload()).status_code for _ in range(allowed + 1)]
     assert codes == [200] * allowed + [429]
 
 
@@ -337,17 +355,24 @@ def test_endpoints_503_without_model_stack(monkeypatch):
 # CORS
 # ============================================================
 
+
 def test_cors_preflight_allowed_origin():
     origin = app_main.ALLOWED_ORIGINS[0]
-    resp = client.options("/predict", headers={
-        "Origin": origin, "Access-Control-Request-Method": "POST"})
+    resp = client.options(
+        "/predict", headers={"Origin": origin, "Access-Control-Request-Method": "POST"}
+    )
     assert resp.status_code == 200
     assert resp.headers["access-control-allow-origin"] == origin
 
 
 def test_cors_preflight_disallowed_origin():
-    resp = client.options("/predict", headers={
-        "Origin": "https://not-allowed.example.com", "Access-Control-Request-Method": "POST"})
+    resp = client.options(
+        "/predict",
+        headers={
+            "Origin": "https://not-allowed.example.com",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
     assert resp.status_code == 400
     assert "access-control-allow-origin" not in resp.headers
 
@@ -356,17 +381,24 @@ def test_cors_preflight_disallowed_origin():
 # Model loading: lazy, warm start, custom checkpoints
 # ============================================================
 
+
 @pytest.fixture
 def fresh_model_state(monkeypatch):
     """Empty lazy singleton on CPU; everything is restored after the test."""
     if not app_main.TORCH_AVAILABLE:
         pytest.skip("torch/torchvision not installed: model stack unavailable")
     import torch
+
     from app import model as model_module
 
-    for name, value in [("_model", None), ("_device", None), ("_model_name", None),
-                        ("_warm_thread", None), ("_warm_failed", False),
-                        ("_load_error", None)]:
+    for name, value in [
+        ("_model", None),
+        ("_device", None),
+        ("_model_name", None),
+        ("_warm_thread", None),
+        ("_warm_failed", False),
+        ("_load_error", None),
+    ]:
         monkeypatch.setattr(model_module, name, value)
     monkeypatch.setattr(model_module, "select_device", lambda: torch.device("cpu"))
     return model_module
@@ -428,15 +460,17 @@ def test_warm_start_failure_reported_by_readyz(monkeypatch, fresh_model_state):
 
 @pytest.mark.parametrize("wrap", [False, True])
 def test_finetuned_checkpoint_with_aux_head_and_custom_classes(
-        tmp_path, monkeypatch, fresh_model_state, wrap):
+    tmp_path, monkeypatch, fresh_model_state, wrap
+):
     """A fine-tune started from torchvision's pretrained weights carries
     aux_classifier.* tensors and usually has its own class count."""
     import torch
     from torchvision.models.segmentation import deeplabv3_mobilenet_v3_large
 
     torch.manual_seed(0)
-    src = deeplabv3_mobilenet_v3_large(weights=None, weights_backbone=None,
-                                       num_classes=3, aux_loss=True)
+    src = deeplabv3_mobilenet_v3_large(
+        weights=None, weights_backbone=None, num_classes=3, aux_loss=True
+    )
     state = src.state_dict()
     path = tmp_path / "finetuned.pth"
     # wrap=True mimics torchvision's reference train.py checkpoint layout
@@ -468,16 +502,18 @@ def test_pretrained_path_rejects_non_voc_class_count(monkeypatch, fresh_model_st
 # Checkpoint loading
 # ============================================================
 
+
 @requires_model_stack
 @pytest.mark.parametrize("suffix, wrap", [(".ckpt", True), (".pth", False), (".pth", True)])
 def test_load_weights_formats(tmp_path, suffix, wrap):
     import torch
+
     from app import model as model_module
 
     torch.manual_seed(0)
     src = torch.nn.Sequential(torch.nn.Conv2d(3, 4, 1), torch.nn.Conv2d(4, 2, 1))
     state = src.state_dict()
-    if suffix == ".ckpt":     # Lightning: nested and prefixed with the module attribute
+    if suffix == ".ckpt":  # Lightning: nested and prefixed with the module attribute
         state = {"state_dict": {f"model.{k}": v for k, v in state.items()}, "epoch": 3}
     elif wrap:
         state = {"state_dict": state}
@@ -486,13 +522,14 @@ def test_load_weights_formats(tmp_path, suffix, wrap):
 
     dst = torch.nn.Sequential(torch.nn.Conv2d(3, 4, 1), torch.nn.Conv2d(4, 2, 1))
     model_module.load_weights(dst, str(path), torch.device("cpu"))
-    for a, b in zip(src.state_dict().values(), dst.state_dict().values()):
+    for a, b in zip(src.state_dict().values(), dst.state_dict().values(), strict=True):
         assert torch.equal(a, b)
 
 
 @requires_model_stack
 def test_load_weights_rejects_unknown_suffix(tmp_path):
     import torch
+
     from app import model as model_module
 
     path = tmp_path / "weights.bin"
@@ -504,6 +541,7 @@ def test_load_weights_rejects_unknown_suffix(tmp_path):
 # ============================================================
 # Defaults, boundaries and preprocessing
 # ============================================================
+
 
 def test_documented_defaults(monkeypatch):
     # Module constants are read at import, so check the values this session got.
@@ -553,11 +591,12 @@ def test_predict_applies_exif_orientation(dummy_model):
 
     img = Image.new("RGB", (40, 20), (10, 20, 30))
     exif = Image.Exif()
-    exif[0x0112] = 6                      # rotate 90 degrees when displayed: 20 x 40
+    exif[0x0112] = 6  # rotate 90 degrees when displayed: 20 x 40
     buf = io.BytesIO()
     img.save(buf, "JPEG", exif=exif)
-    resp = client.post("/predict?include_mask=true",
-                       files={"file": ("p.jpg", buf.getvalue(), "image/jpeg")})
+    resp = client.post(
+        "/predict?include_mask=true", files={"file": ("p.jpg", buf.getvalue(), "image/jpeg")}
+    )
     body = resp.json()
     assert (body["width"], body["height"]) == (20, 40)
     mask = Image.open(io.BytesIO(base64.b64decode(body["mask_png_base64"])))
@@ -568,6 +607,7 @@ def test_predict_applies_exif_orientation(dummy_model):
 def test_preprocess_matches_hand_computed_normalisation():
     import torch
     from PIL import Image
+
     from app import model as model_module
 
     tensor, size = model_module._preprocess(Image.new("RGB", (4, 4), (255, 0, 128)))
@@ -586,6 +626,7 @@ def test_preprocess_matches_torchvision_transform():
     import torch
     from PIL import Image
     from torchvision.models.segmentation import DeepLabV3_ResNet50_Weights
+
     from app import model as model_module
 
     rng = np.random.default_rng(0)
@@ -604,7 +645,7 @@ def test_predict_maps_classes_by_pixel_content(monkeypatch, dummy_model):
             logits = torch.zeros(n, 21, h, w)
             logits[:, 0] = 1.0
             logits[:, 15, :, : w // 2] = 2.0
-            logits[:, 12, :, w // 2:] = 2.0
+            logits[:, 12, :, w // 2 :] = 2.0
             return {"out": logits}
 
     monkeypatch.setattr(dummy_model, "_model", HalfModel().eval())
@@ -614,6 +655,7 @@ def test_predict_maps_classes_by_pixel_content(monkeypatch, dummy_model):
 
     import numpy as np
     from PIL import Image
+
     mask = np.asarray(Image.open(io.BytesIO(base64.b64decode(body["mask_png_base64"]))))
     assert set(np.unique(mask[:, :16])) == {15} and set(np.unique(mask[:, 16:])) == {12}
 
@@ -623,8 +665,7 @@ def test_inference_ms_is_measured_in_milliseconds(monkeypatch, dummy_model):
 
     ticks = iter([0.0, 0.25])
     # Replace only app.main's `time` name, so other libraries keep the real clock.
-    monkeypatch.setattr(app_main, "time",
-                        types.SimpleNamespace(perf_counter=lambda: next(ticks)))
+    monkeypatch.setattr(app_main, "time", types.SimpleNamespace(perf_counter=lambda: next(ticks)))
     assert client.post("/predict", files=_png_upload()).json()["inference_ms"] == 250.0
 
 
@@ -634,9 +675,9 @@ def test_palette_keeps_background_black_and_classes_distinct():
 
     pal = model_module._voc_palette()
     assert pal[:3] == [0, 0, 0]
-    colours = {tuple(pal[i * 3:i * 3 + 3]) for i in range(21)}
+    colours = {tuple(pal[i * 3 : i * 3 + 3]) for i in range(21)}
     assert len(colours) == 21
-    assert tuple(pal[8 * 3:8 * 3 + 3]) == (64, 0, 0)     # VOC "cat"
+    assert tuple(pal[8 * 3 : 8 * 3 + 3]) == (64, 0, 0)  # VOC "cat"
 
 
 def test_class_with_index_beyond_names_gets_numeric_label(monkeypatch, dummy_model):
@@ -663,6 +704,7 @@ def test_class_names_reject_duplicates_and_too_many(monkeypatch):
 # ============================================================
 # Model name, weights path, failures, concurrency
 # ============================================================
+
 
 @requires_model_stack
 @pytest.mark.parametrize("name", ["typo", "DeepLabV3", "deeplabv3", "_deeplabv3_resnet"])
@@ -696,9 +738,14 @@ def test_missing_weights_path_and_bad_warm_start_stop_startup():
         ({"WARM_START": "maybe"}, "ValueError", "WARM_START"),
     ]
     for env, exc, text in cases:
-        proc = subprocess.run([sys.executable, "-c", script.format(exc=exc)], cwd=REPO_ROOT,
-                              env={**os.environ, "OMP_NUM_THREADS": "1", **env},
-                              capture_output=True, text=True, timeout=120)
+        proc = subprocess.run(
+            [sys.executable, "-c", script.format(exc=exc)],
+            cwd=REPO_ROOT,
+            env={**os.environ, "OMP_NUM_THREADS": "1", **env},
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
         assert proc.returncode == 0, proc.stderr
         assert text in proc.stdout
 
@@ -717,6 +764,7 @@ def test_lazy_load_failure_is_503_and_reported_by_readyz(monkeypatch, fresh_mode
 
 def test_pt_checkpoint_is_accepted(tmp_path):
     import torch
+
     from app import model as model_module
 
     net = torch.nn.Conv2d(3, 2, 1)
@@ -732,8 +780,9 @@ def test_pretrained_path_drops_aux_head(monkeypatch, fresh_model_state):
 
     def factory(weights=None, **kwargs):
         assert weights == "DEFAULT"
-        return deeplabv3_mobilenet_v3_large(weights=None, weights_backbone=None,
-                                            num_classes=21, aux_loss=True)
+        return deeplabv3_mobilenet_v3_large(
+            weights=None, weights_backbone=None, num_classes=21, aux_loss=True
+        )
 
     _register_factory(monkeypatch, fresh_model_state, "aux_dummy", factory)
     assert fresh_model_state.get_model().aux_classifier is None
@@ -751,6 +800,8 @@ def test_busy_inference_slots_return_503_with_retry_after(monkeypatch, dummy_mod
 
 
 def test_cors_allows_only_get_and_post():
-    resp = client.options("/predict", headers={
-        "Origin": app_main.ALLOWED_ORIGINS[0], "Access-Control-Request-Method": "POST"})
+    resp = client.options(
+        "/predict",
+        headers={"Origin": app_main.ALLOWED_ORIGINS[0], "Access-Control-Request-Method": "POST"},
+    )
     assert resp.headers["access-control-allow-methods"] == "GET, POST"

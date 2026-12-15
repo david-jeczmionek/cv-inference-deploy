@@ -7,7 +7,6 @@ instead of changing behaviour silently.
 """
 
 import os
-from typing import List
 
 
 def env_int(name: str, default: int, minimum: int = 1) -> int:
@@ -45,6 +44,6 @@ def env_bool(name: str, default: bool = False) -> bool:
     raise ValueError(f"{name} must be true or false, got {os.environ[name].strip()!r}")
 
 
-def env_list(name: str) -> List[str]:
+def env_list(name: str) -> list[str]:
     """Comma-separated setting, whitespace stripped and empty items dropped."""
     return [item.strip() for item in os.environ.get(name, "").split(",") if item.strip()]

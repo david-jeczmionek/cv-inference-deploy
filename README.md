@@ -176,6 +176,7 @@ cd cv-inference-deploy
 python3.11 -m venv .venv && source .venv/bin/activate
 make install        # about 1.5 min: downloads torch and torchvision from PyPI
 make test           # 63 passed
+make lint           # ruff check and ruff format --check
 ```
 
 The service in Docker (needs internet for the 160 MB weights on the first
@@ -285,11 +286,12 @@ results/pytest.txt    output of the last full test run
 Dockerfile            CPU image (python:3.11-slim, CPU torch wheels, non-root)
 Dockerfile.gpu        GPU image (pytorch/pytorch CUDA runtime base)
 docker-compose.yml    local run of the CPU image
-Makefile              install, test, run
+Makefile              help, install, test, lint, format, run
+pyproject.toml        ruff configuration
 .env.example          every setting, empty or commented out
-.github/workflows/    CI: make test on ubuntu-latest, Python 3.11
+.github/workflows/    CI: make lint and make test on ubuntu-latest, Python 3.11
 requirements.txt      pinned runtime dependencies (installed in the images)
-requirements-dev.txt  runtime + test dependencies
+requirements-dev.txt  runtime + test and lint dependencies
 ```
 
 ## Limitations

@@ -1,0 +1,15 @@
+# Tool configuration only; the service is run from source and is not packaged.
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI declares parameters through call defaults (File, Query, Depends).
+extend-immutable-calls = ["fastapi.Depends", "fastapi.File", "fastapi.Query"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests assert on error paths with broad pytest.raises and string fixtures.
+"tests/*" = ["B017", "E501"]
