@@ -18,9 +18,16 @@ torchvision on the subset of COCO that contains those categories.
   [Reproducing the results](#reproducing-the-results)). The GPU image, the
   first-request weight download and both cloud deployments are untested.
 
+![The API's answer for one photo: input, returned class mask and the mask over the input](docs/images/example_prediction.png)
+
+*One `POST /predict?include_mask=true` to the CPU service on an Apple M3 Pro: the motorbike gets
+31.7% of the 741 x 497 pixels, everything else is background (0.5 s per request once the model is
+loaded). Made with `python examples/example_prediction.py <image>` against a running API. Photo:
+Middlebury 2014 stereo dataset, "Motorcycle" left view (Scharstein et al. 2014).*
+
 ## What it does
 
-```
+```text
                         +----------------------------------------------+
                         |                 Container                    |
                         |                                              |
@@ -218,7 +225,7 @@ Interactive API docs: http://localhost:8080/docs
 ### Reproducing the results
 
 This repo has no accuracy or benchmark numbers. The claims it makes are the
-test count, the probe and auth behaviour, and the container smoke run.
+test count, the probe and auth behaviour, the container smoke run and the example figure.
 
 | Claim | Command | Time (M3 Pro, 3 threads) | Needs |
 | ----- | ------- | ------------------------ | ----- |
@@ -226,6 +233,7 @@ test count, the probe and auth behaviour, and the container smoke run.
 | CPU image builds | `docker compose build` | about 1.5 min for the dependency layer with a warm base image | Docker, PyPI and download.pytorch.org |
 | `/healthz` 200, `/readyz` 503 then 200 after the first predict, 401 without the key and 200 with it | the `curl` commands above | first `/predict` about 7 s at 640 x 480 with 3 CPUs (single run, not a benchmark) | the 160 MB weights, or any `WEIGHTS_PATH` checkpoint |
 | Memory about 0.5 GiB after one 640 x 480 prediction | `docker stats --no-stream` | single reading, not a benchmark | as above |
+| Example figure at the top (`docs/images/example_prediction.png`) | `make run`, then `python examples/example_prediction.py <image> --out docs/images/example_prediction.png` | about 1 s per request after the model load | a running API with the weights |
 
 Not run: the GPU image (`Dockerfile.gpu`, needs an NVIDIA GPU), the cloud
 deployments, and the weight download itself (the runs above used a local copy
@@ -265,12 +273,13 @@ custom models and the table of all variables with defaults are in
 
 ## Repository layout
 
-```
+```text
 app/main.py           FastAPI app: probes, auth, rate limits, CORS, /predict
 app/model.py          lazy model singleton, weight loading, pre/post-processing
 app/config.py         environment-variable parsing
 app/schemas.py        pydantic response models
 tests/test_api.py     API, config and checkpoint tests (CPU, no downloads)
+examples/             example_prediction.py: send an image to a running API, draw the mask
 docs/                 deployment notes (Cloud Run, ECS Fargate), customisation and settings
 results/pytest.txt    output of the last full test run
 Dockerfile            CPU image (python:3.11-slim, CPU torch wheels, non-root)
@@ -339,7 +348,12 @@ requirements-dev.txt  runtime + test dependencies
 - **Training data of the default weights**: a subset of COCO restricted to
   the 20 Pascal VOC categories. COCO annotations are CC BY 4.0; the images
   are subject to the Flickr Terms of Use.
+- **Example figure photo**: the "Motorcycle" left view of the Middlebury 2014 stereo dataset
+  (https://vision.middlebury.edu/stereo/data/scenes2014/), used for research and shown with
+  attribution; the image itself is not in this repo.
 - References:
+  - Scharstein, D. et al. (2014). High-resolution stereo datasets with subpixel-accurate ground
+    truth. GCPR 2014, LNCS 8753, 31-42.
   - Chen, L.-C., Papandreou, G., Schroff, F., Adam, H. (2017). Rethinking
     Atrous Convolution for Semantic Image Segmentation. arXiv:1706.05587.
   - He, K., Zhang, X., Ren, S., Sun, J. (2016). Deep Residual Learning for
