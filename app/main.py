@@ -209,7 +209,11 @@ async def readyz():
     "/model/info",
     response_model=ModelInfoResponse,
     dependencies=[Depends(verify_api_key)],
-    responses={401: {"model": ErrorResponse}, 503: {"model": ErrorResponse}},
+    responses={
+        401: {"model": ErrorResponse},
+        429: {"description": "Rate limit exceeded"},
+        503: {"model": ErrorResponse},
+    },
     tags=["model"],
 )
 @limiter.limit(INFO_RATE_LIMIT)
@@ -233,6 +237,8 @@ def get_model_info(request: Request):
         400: {"model": ErrorResponse},
         401: {"model": ErrorResponse},
         413: {"model": ErrorResponse},
+        415: {"model": ErrorResponse},
+        429: {"description": "Rate limit exceeded"},
         500: {"model": ErrorResponse},
         503: {"model": ErrorResponse},
     },

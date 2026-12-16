@@ -865,6 +865,13 @@ def test_busy_inference_slots_return_503_with_retry_after(monkeypatch, dummy_mod
     assert resp.headers["retry-after"]
 
 
+def test_openapi_lists_every_error_status_the_routes_return():
+    paths = app.openapi()["paths"]
+    predict = set(paths["/predict"]["post"]["responses"])
+    assert {"400", "401", "413", "415", "422", "429", "500", "503"} <= predict
+    assert {"401", "429", "503"} <= set(paths["/model/info"]["get"]["responses"])
+
+
 def test_cors_allows_only_get_and_post():
     resp = client.options(
         "/predict",
