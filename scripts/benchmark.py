@@ -2,6 +2,7 @@
 
     python scripts/benchmark.py                 # results/latency.json
     python scripts/benchmark.py --plot          # and docs/images/latency.png (needs matplotlib)
+    python scripts/benchmark.py --plot-only     # redraw the figure from results/latency.json
 
 Measures the model path the service runs per request (preprocess, forward pass, class histogram;
 no HTTP, no mask PNG) for the default model, deeplabv3_resnet50, with a random-weights checkpoint
@@ -128,8 +129,10 @@ def worker(device: str, concurrency: int) -> dict:
 
 
 def agreement() -> dict:
-    """Largest logit difference and share of equal class labels, eager against TorchScript, on
-    the benchmark input at MAX_IMAGE_SIDE 512 (CPU)."""
+    """Eager against TorchScript on the CPU, both in one process, on a 384 x 512 input (the
+    inference size at MAX_IMAGE_SIDE 512): largest logit difference, share of equal class labels,
+    and the forward-pass time of each, taking turns call by call (WARMUP calls each first, then
+    REQUESTS timed calls each), so a change in load during the measurement hits both alike."""
     import torch
 
     from app import model as model_module
@@ -139,12 +142,24 @@ def agreement() -> dict:
     eager = model_module.get_model()
     compiled = model_module.to_torchscript(eager)
     x = torch.randn(1, 3, 384, 512)
+    times: dict[str, list[float]] = {"eager": [], "torchscript": []}
     with torch.inference_mode():
         a, b = eager(x)["out"], compiled(x)["out"]
+        for _ in range(WARMUP):
+            eager(x), compiled(x)
+        for _ in range(REQUESTS):
+            for name, m in (("eager", eager), ("torchscript", compiled)):
+                start = time.perf_counter()
+                m(x)
+                times[name].append((time.perf_counter() - start) * 1000)
+    p50 = {name: _percentile(t, 0.5) for name, t in times.items()}
     return {
         "input_shape": list(x.shape),
         "max_abs_logit_diff": float((a - b).abs().max()),
         "same_label_share": float((a.argmax(1) == b.argmax(1)).float().mean()),
+        "forward_p50_ms": {name: round(v, 1) for name, v in p50.items()},
+        "eager_over_torchscript": round(p50["eager"] / p50["torchscript"], 2),
+        "torch_threads": torch.get_num_threads(),
     }
 
 
@@ -181,6 +196,7 @@ def main() -> None:
     )
     ap.add_argument("--out", default=str(ROOT / "results" / "latency.json"))
     ap.add_argument("--plot", action="store_true", help="also draw docs/images/latency.png")
+    ap.add_argument("--plot-only", action="store_true", help="only redraw the figure from --out")
     ap.add_argument("--worker", nargs=2, metavar=("DEVICE", "CONCURRENCY"), help=argparse.SUPPRESS)
     ap.add_argument("--agreement", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
@@ -189,6 +205,11 @@ def main() -> None:
         return
     if args.agreement:
         print(json.dumps(agreement()))
+        return
+    if args.plot_only:
+        print(
+            plot(json.loads(Path(args.out).read_text()), ROOT / "docs" / "images" / "latency.png")
+        )
         return
 
     import torch
@@ -265,7 +286,7 @@ def main() -> None:
 
 
 def unlocked_summary(results: dict) -> str:
-    """One line on mps_without_lock, e.g. "concurrency 2: 1 of 3 finished, 2 hung; ..."."""
+    """One line on mps_without_lock, e.g. "concurrency 2: 1 of 3 finished, 2 of 3 hung; ..."."""
     parts = []
     for conc in sorted({r["concurrency"] for r in results.get("mps_without_lock", [])}):
         rows = [r for r in results["mps_without_lock"] if r["concurrency"] == conc]
@@ -274,8 +295,8 @@ def unlocked_summary(results: dict) -> str:
             "crashed": sum(r["outcome"].startswith("exit status") for r in rows),
             "hung": sum(r["outcome"].startswith("no result") for r in rows),
         }
-        text = ", ".join(f"{n} {what}" for what, n in counts.items() if n)
-        parts.append(f"concurrency {conc}: {text} of {len(rows)}")
+        text = ", ".join(f"{n} of {len(rows)} {what}" for what, n in counts.items() if n)
+        parts.append(f"concurrency {conc}: {text}")
     return "; ".join(parts)
 
 
@@ -330,7 +351,7 @@ def plot(results: dict, out: Path) -> Path:
         )
     left.set_xticks(range(len(SIDES)), [str(s) for s in SIDES])
     left.set_xlabel("MAX_IMAGE_SIDE (px), concurrency 1")
-    left.set_ylabel("latency per call (ms): bar p50, whisker p95")
+    left.set_ylabel("ms per call (bar p50, whisker p95)")
     right.set_xticks(CONCURRENCY)
     right.set_xlabel(f"concurrent calls (MAX_IMAGE_SIDE {CONCURRENCY_SIDE})")
     right.set_ylabel("throughput (calls per second)")
@@ -354,12 +375,12 @@ def plot(results: dict, out: Path) -> Path:
                 color=color,
             )
     if results.get("mps_without_lock"):
-        right.text(
-            0.0,
-            -0.28,
-            "MPS without the service's forward lock: " + unlocked_summary(results),
-            transform=right.transAxes,
-            fontsize=7,
+        fig.text(
+            0.01,
+            0.01,
+            "MPS with the service's one-at-a-time forward lock removed: "
+            + unlocked_summary(results),
+            fontsize=7.5,
             color=colors[("mps", "eager")],
         )
     load = results["load_average_before"][0], results["load_average_after"][0]
@@ -370,7 +391,7 @@ def plot(results: dict, out: Path) -> Path:
         x=0.01,
         ha="left",
     )
-    fig.tight_layout()
+    fig.tight_layout(rect=(0, 0.04, 1, 0.96))
     fig.savefig(out)
     plt.close(fig)
     return out

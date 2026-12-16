@@ -34,7 +34,7 @@ def test_unlocked_summary_counts_outcomes():
         {"concurrency": 4, "outcome": "exit status -11"},
     ]
     assert benchmark.unlocked_summary({"mps_without_lock": rows}) == (
-        "concurrency 2: 1 finished, 1 hung of 2; concurrency 4: 2 crashed of 2"
+        "concurrency 2: 1 of 2 finished, 1 of 2 hung; concurrency 4: 2 of 2 crashed"
     )
     assert benchmark.unlocked_summary({}) == ""
 
