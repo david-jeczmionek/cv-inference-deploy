@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help install test test-log lint format run
+.PHONY: help install test test-log lint format run benchmark
 
 help:  ## List the available targets
 	@grep -E '^[a-z_-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
@@ -29,6 +29,11 @@ lint:  ## Check style with ruff (lint rules and formatting)
 format:  ## Apply ruff formatting and safe lint fixes
 	python -m ruff check --fix .
 	python -m ruff format .
+
+# results/latency.json and docs/images/latency.png (the figure needs matplotlib). Every number
+# depends on the machine's load, which is recorded with them: run it on an otherwise idle machine.
+benchmark:  ## Latency, throughput and memory of the model path, random weights (no download)
+	python scripts/benchmark.py --plot
 
 # Local development: auth is off unless API_KEY is set (or AUTH_DISABLED=false is passed).
 run:  ## Start the API with auto-reload on port 8080, auth off
