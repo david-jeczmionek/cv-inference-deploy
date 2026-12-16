@@ -107,8 +107,9 @@ to exactly 1.
 
 - CI builds the CPU image and smoke-tests it (`scripts/smoke_test.sh`). The
   GPU image is not built anywhere: its base tag
-  (`pytorch/pytorch:2.15.0-cuda13.2-cudnn9-runtime`) needs an NVIDIA GPU to be
-  useful; check that it suits your driver, or pass another with
+  (`pytorch/pytorch:2.15.0-cuda13.2-cudnn9-runtime`) exists on Docker Hub
+  (linux/amd64 only) but needs an NVIDIA GPU to be useful; check that it suits
+  your driver, or pass another with
   `--build-arg BASE_IMAGE=...`. Neither base image is pinned by digest.
 - The rate limiter keeps counts in process memory and keys on the client IP.
   Each instance counts separately, and behind a load balancer uvicorn only

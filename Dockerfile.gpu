@@ -10,10 +10,11 @@
 # that bring their own multi-GB CUDA stack, possibly for a different CUDA
 # version.
 #
-# The default tag has not been pulled or built for this repo. Check that it
-# exists and that its CUDA version suits the host's NVIDIA driver, e.g.
-#   docker manifest inspect pytorch/pytorch:2.15.0-cuda13.2-cudnn9-runtime
-# and choose another tag with the same torch version if needed:
+# The default tag exists on Docker Hub as a linux/amd64 image, checked with
+#   docker manifest inspect -v pytorch/pytorch:2.15.0-cuda13.2-cudnn9-runtime
+# It has not been pulled or built for this repo. Check that its CUDA version
+# suits the host's NVIDIA driver, and choose another tag with the same torch
+# version if needed:
 #   docker build -f Dockerfile.gpu --build-arg BASE_IMAGE=<tag> -t cv-inference-gpu .
 
 ARG BASE_IMAGE=pytorch/pytorch:2.15.0-cuda13.2-cudnn9-runtime
