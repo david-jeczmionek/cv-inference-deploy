@@ -57,7 +57,8 @@ class PredictResponse(BaseModel):
     inference_ms: float = Field(
         description="Server-side time for preprocessing, the forward pass and "
         "postprocessing (histogram, optional mask PNG), in milliseconds. "
-        "Excludes the one-off model load on the first request."
+        "Excludes the one-off model load on the first request and the wait for a "
+        "free inference slot."
     )
 
 

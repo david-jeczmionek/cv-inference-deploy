@@ -27,7 +27,6 @@ Design notes
 import logging
 import os
 import secrets
-import time
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
@@ -292,9 +291,7 @@ def predict(
         raise HTTPException(503, "Model failed to load; see the server logs") from None
 
     try:
-        start = time.perf_counter()
         result = model_module.predict(image, include_mask=include_mask)
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
     except model_module.InferenceBusy:
         raise HTTPException(
             503, "All inference slots are busy; retry shortly", headers={"Retry-After": "5"}
@@ -309,5 +306,5 @@ def predict(
         height=result["height"],
         class_histogram=result["class_histogram"],
         mask_png_base64=result["mask_png_base64"],
-        inference_ms=round(elapsed_ms, 1),
+        inference_ms=round(result["inference_ms"], 1),
     )

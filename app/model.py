@@ -25,6 +25,7 @@ import inspect
 import io
 import logging
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -405,12 +406,16 @@ def _mask_to_png_base64(class_map: np.ndarray) -> str:
 def predict(image: Image.Image, include_mask: bool = False) -> dict:
     """Run segmentation on a PIL image, at most MAX_CONCURRENT_INFERENCES at a time.
 
-    Raises InferenceBusy when no slot frees up within INFERENCE_QUEUE_TIMEOUT_S.
+    Raises InferenceBusy when no slot frees up within INFERENCE_QUEUE_TIMEOUT_S. The result's
+    inference_ms starts once a slot is taken, so the wait for a free slot is not counted.
     """
     if not _inference_slots.acquire(timeout=INFERENCE_QUEUE_TIMEOUT_S):
         raise InferenceBusy("all inference slots are busy")
     try:
-        return _predict(image, include_mask)
+        start = time.perf_counter()
+        result = _predict(image, include_mask)
+        result["inference_ms"] = (time.perf_counter() - start) * 1000.0
+        return result
     finally:
         _inference_slots.release()
 

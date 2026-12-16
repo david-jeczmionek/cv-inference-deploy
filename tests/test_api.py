@@ -678,9 +678,23 @@ def test_inference_ms_is_measured_in_milliseconds(monkeypatch, dummy_model):
     import types
 
     ticks = iter([0.0, 0.25])
-    # Replace only app.main's `time` name, so other libraries keep the real clock.
-    monkeypatch.setattr(app_main, "time", types.SimpleNamespace(perf_counter=lambda: next(ticks)))
+    # Replace only app.model's `time` name, so other libraries keep the real clock.
+    monkeypatch.setattr(
+        dummy_model, "time", types.SimpleNamespace(perf_counter=lambda: next(ticks))
+    )
     assert client.post("/predict", files=_png_upload()).json()["inference_ms"] == 250.0
+
+
+def test_inference_ms_excludes_the_wait_for_a_slot(monkeypatch, dummy_model):
+    import threading
+
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(dummy_model, "_inference_slots", slots)
+    slots.acquire()  # another request holds the only slot for 0.5 s
+    threading.Timer(0.5, slots.release).start()
+    resp = client.post("/predict", files=_png_upload())
+    assert resp.status_code == 200
+    assert resp.json()["inference_ms"] < 400
 
 
 @requires_model_stack
