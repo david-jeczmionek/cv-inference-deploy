@@ -34,7 +34,9 @@ and a malformed value stops startup with an error.
 
 | Variable              | Default                | Purpose                                              |
 | --------------------- | ---------------------- | ---------------------------------------------------- |
-| `API_KEY`             | *(empty = auth off)*   | Required value of the `X-API-Key` header             |
+| `API_KEY`             | *(empty)*              | Required value of the `X-API-Key` header             |
+| `AUTH_DISABLED`       | *(empty = false)*      | `true` serves without a key (local only); without it and without `API_KEY` the model routes answer 503 |
+| `MAX_UPLOAD_BYTES`    | `50000000` (50 MB)     | Larger `POST /predict` bodies are rejected with 413 before they are read |
 | `ALLOWED_ORIGINS`     | localhost dev ports    | Comma-separated CORS allowlist                       |
 | `MODEL_NAME`          | `deeplabv3_resnet50`   | torchvision segmentation factory name                |
 | `WEIGHTS_PATH`        | *(empty = pretrained)* | Path to custom `.ckpt`/`.pth`/`.pt` weights          |

@@ -11,6 +11,7 @@ broken torch install fail instead.
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -29,8 +30,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.fixture(autouse=True)
 def no_api_key(monkeypatch):
-    """Default every test to dev mode (no API key configured)."""
+    """Default every test to dev mode: no API key, auth switched off explicitly."""
     monkeypatch.delenv("API_KEY", raising=False)
+    monkeypatch.setenv("AUTH_DISABLED", "true")
 
 
 @pytest.fixture(autouse=True)
@@ -219,6 +221,42 @@ def test_model_info_ok_with_correct_key(monkeypatch):
 def test_model_info_ok_in_dev_mode_without_key():
     resp = client.get("/model/info")
     assert resp.status_code == 200
+
+
+@pytest.mark.parametrize("disabled", [None, "", "false"])
+def test_auth_fails_closed_without_a_key_unless_disabled(monkeypatch, disabled):
+    if disabled is None:
+        monkeypatch.delenv("AUTH_DISABLED")
+    else:
+        monkeypatch.setenv("AUTH_DISABLED", disabled)
+    resp = client.get("/model/info")
+    assert resp.status_code == 503 and "API_KEY" in resp.json()["detail"]
+    resp = client.post("/predict", files={"file": ("t.png", _make_test_image(), "image/png")})
+    assert resp.status_code == 503
+    assert client.get("/healthz").status_code == 200  # probes stay unauthenticated
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="needs make")
+def test_make_run_switches_auth_off_only_for_local_development():
+    out = subprocess.run(["make", "-n", "run"], cwd=REPO_ROOT, capture_output=True, text=True)
+    assert "AUTH_DISABLED=${AUTH_DISABLED:-true} uvicorn app.main:app" in out.stdout
+
+
+def test_a_key_is_enforced_even_with_auth_disabled(monkeypatch):
+    monkeypatch.setenv("API_KEY", "test-secret")
+    assert client.get("/model/info").status_code == 401
+
+
+def test_malformed_auth_disabled_stops_startup():
+    env = {**os.environ, "AUTH_DISABLED": "maybe"}
+    out = subprocess.run(
+        [sys.executable, "-c", "import app.main"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert out.returncode != 0 and "AUTH_DISABLED must be true or false" in out.stderr
 
 
 # ============================================================
@@ -868,7 +906,7 @@ def test_busy_inference_slots_return_503_with_retry_after(monkeypatch, dummy_mod
 def test_openapi_lists_every_error_status_the_routes_return():
     paths = app.openapi()["paths"]
     predict = set(paths["/predict"]["post"]["responses"])
-    assert {"400", "401", "413", "415", "422", "429", "500", "503"} <= predict
+    assert {"400", "401", "411", "413", "415", "422", "429", "500", "503"} <= predict
     assert {"401", "429", "503"} <= set(paths["/model/info"]["get"]["responses"])
 
 
@@ -878,3 +916,42 @@ def test_cors_allows_only_get_and_post():
         headers={"Origin": app_main.ALLOWED_ORIGINS[0], "Access-Control-Request-Method": "POST"},
     )
     assert resp.headers["access-control-allow-methods"] == "GET, POST"
+
+
+# ============================================================
+# Upload size, checked before the body is read
+# ============================================================
+
+
+def test_upload_over_the_limit_is_refused_before_the_form_is_parsed(monkeypatch, dummy_model):
+    from starlette.requests import Request as StarletteRequest
+
+    def no_parsing(*args, **kwargs):
+        raise AssertionError("the multipart body was parsed")
+
+    monkeypatch.setattr(app_main, "MAX_UPLOAD_BYTES", 1000)
+    monkeypatch.setattr(StarletteRequest, "form", no_parsing)
+    resp = client.post("/predict", files={"file": ("t.png", b"x" * 2000, "image/png")})
+    assert resp.status_code == 413 and "MAX_UPLOAD_BYTES=1000" in resp.json()["detail"]
+
+
+def test_upload_under_the_limit_is_served(monkeypatch, dummy_model):
+    monkeypatch.setattr(app_main, "MAX_UPLOAD_BYTES", 1_000_000)
+    assert client.post("/predict", files=_png_upload()).status_code == 200
+
+
+def test_upload_without_content_length_is_refused(dummy_model):
+    def chunks():
+        yield b"--x\r\n"
+
+    resp = client.post(
+        "/predict", content=chunks(), headers={"Content-Type": "multipart/form-data; boundary=x"}
+    )
+    assert resp.status_code == 411
+
+
+def test_upload_limit_answers_carry_cors_headers(monkeypatch, dummy_model):
+    monkeypatch.setattr(app_main, "MAX_UPLOAD_BYTES", 10)
+    origin = app_main.ALLOWED_ORIGINS[0]
+    resp = client.post("/predict", files=_png_upload(), headers={"Origin": origin})
+    assert resp.status_code == 413 and resp.headers["access-control-allow-origin"] == origin

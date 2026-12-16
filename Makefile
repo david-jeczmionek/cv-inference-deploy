@@ -30,5 +30,6 @@ format:  ## Apply ruff formatting and safe lint fixes
 	python -m ruff check --fix .
 	python -m ruff format .
 
-run:  ## Start the API with auto-reload on port 8080
-	uvicorn app.main:app --reload --port 8080
+# Local development: auth is off unless API_KEY is set (or AUTH_DISABLED=false is passed).
+run:  ## Start the API with auto-reload on port 8080, auth off
+	AUTH_DISABLED=$${AUTH_DISABLED:-true} uvicorn app.main:app --reload --port 8080

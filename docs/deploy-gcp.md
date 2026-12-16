@@ -30,7 +30,8 @@ gcloud builds submit \
 ## API key secret
 
 Create the key before the first deploy: `--allow-unauthenticated` makes the
-service public, and without `API_KEY` the app runs with auth disabled.
+service public, and without `API_KEY` (and without `AUTH_DISABLED=true`) the
+model routes answer 503.
 
 ```bash
 API_KEY=$(openssl rand -hex 32)

@@ -17,9 +17,12 @@ Design notes
   WARM_START=true: in the default lazy mode the model loads on the first
   /predict, so an instance held out of rotation until /readyz is 200 would
   never receive that request. In lazy mode /readyz is a monitoring signal.
-- API key auth with dev passthrough: when API_KEY is unset, auth is
-  disabled (local development, logged as a warning at startup); when set,
-  X-API-Key must match.
+- API key auth that fails closed: when API_KEY is set, X-API-Key must
+  match; when it is unset, the model routes answer 503 unless
+  AUTH_DISABLED=true (local development, logged as a warning at startup).
+- Upload size: a POST /predict without Content-Length (411) or with more
+  than MAX_UPLOAD_BYTES (413) is refused by a middleware before the body is
+  read; the multipart parser would otherwise spool any upload to disk first.
 - CORS allowlist from ALLOWED_ORIGINS; defaults to localhost dev ports, not
   "*".
 """
@@ -38,9 +41,10 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app import __version__
-from app.config import env_int, env_list, env_str
+from app.config import env_bool, env_int, env_list, env_str
 from app.schemas import (
     ErrorResponse,
     HealthResponse,
@@ -92,27 +96,36 @@ MAX_IMAGE_PIXELS = env_int("MAX_IMAGE_PIXELS", 50_000_000)
 # uses the same header size, so MAX_IMAGE_PIXELS is the only limit and its
 # message is the one clients see.
 Image.MAX_IMAGE_PIXELS = None
+# Request body limit for /predict, checked from Content-Length before the body is read.
+MAX_UPLOAD_BYTES = env_int("MAX_UPLOAD_BYTES", 50_000_000)
+env_bool("AUTH_DISABLED")  # read per request (verify_api_key); parsed here so a typo stops startup
 
 limiter = Limiter(key_func=get_remote_address)
 
 # ============================================================
-# API key authentication (dev passthrough when API_KEY unset)
+# API key authentication (fails closed unless AUTH_DISABLED=true)
 # ============================================================
 
 _api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 
 async def verify_api_key(api_key: str | None = Depends(_api_key_header)) -> None:
-    """Enforce X-API-Key when API_KEY is configured; allow all otherwise.
+    """Enforce X-API-Key when API_KEY is configured. Without a key, refuse
+    the request (503: the server is not configured) unless AUTH_DISABLED is
+    true, so a deployment that lost its secret does not serve unauthenticated.
 
-    Reading the env var per-request (rather than at import time) keeps the
+    Reading the env vars per-request (rather than at import time) keeps the
     dependency testable and lets the key be rotated without code changes.
     The comparison is constant-time so response timing does not reveal how
     much of a guessed key was right.
     """
     configured = os.environ.get("API_KEY", "")
     if not configured:
-        return  # dev mode: no key configured, allow all
+        if env_bool("AUTH_DISABLED"):
+            return  # local development: auth switched off explicitly
+        raise HTTPException(
+            503, "Authentication is not configured: set API_KEY, or AUTH_DISABLED=true locally"
+        )
     if not secrets.compare_digest((api_key or "").encode(), configured.encode()):
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
@@ -130,8 +143,12 @@ async def lifespan(_app: FastAPI):
     the lifespan startup returns, so loading inline would make /healthz
     unreachable until the model is in memory.
     """
-    if not os.environ.get("API_KEY"):
-        logger.warning("API_KEY is not set: authentication is disabled (development mode)")
+    if os.environ.get("API_KEY"):
+        logger.info("API_KEY is set: X-API-Key is required")
+    elif env_bool("AUTH_DISABLED"):
+        logger.warning("AUTH_DISABLED=true and no API_KEY: authentication is off (development)")
+    else:
+        logger.error("API_KEY is not set: /predict and /model/info answer 503 until it is")
     if TORCH_AVAILABLE and model_module.warm_start_requested():
         logger.info("WARM_START enabled: loading the model in a background thread")
         model_module.start_background_load()
@@ -147,6 +164,36 @@ app = FastAPI(
 
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+
+class UploadLimit:
+    """Refuses a POST /predict before its body is read: 411 without a
+    Content-Length (a chunked upload has none), 413 above MAX_UPLOAD_BYTES.
+    The ASGI server delivers at most Content-Length bytes of body, so the
+    header bounds what the multipart parser can spool to disk."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope["method"] == "POST" and scope["path"] == "/predict":
+            length = dict(scope["headers"]).get(b"content-length")
+            if length is None:
+                status, detail = 411, "Content-Length is required"
+            elif not length.isdigit():
+                status, detail = 400, "Invalid Content-Length"
+            elif int(length) > MAX_UPLOAD_BYTES:
+                status, detail = 413, f"Upload is larger than MAX_UPLOAD_BYTES={MAX_UPLOAD_BYTES}"
+            else:
+                status = 0
+            if status:
+                await JSONResponse({"detail": detail}, status_code=status)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+# Added before CORS, so CORS wraps it and its 411/413 answers carry the CORS headers.
+app.add_middleware(UploadLimit)
 
 # CORS: explicit allowlist from the environment. Defaults cover local
 # development only; set ALLOWED_ORIGINS (comma-separated) in production.
@@ -236,6 +283,7 @@ def get_model_info(request: Request):
     responses={
         400: {"model": ErrorResponse},
         401: {"model": ErrorResponse},
+        411: {"model": ErrorResponse},
         413: {"model": ErrorResponse},
         415: {"model": ErrorResponse},
         429: {"description": "Rate limit exceeded"},

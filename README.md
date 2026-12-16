@@ -4,13 +4,13 @@
 
 A template for serving a PyTorch computer-vision model over HTTP with FastAPI
 and Docker. It includes lazy model loading, separate liveness and readiness
-probes, optional API-key auth, rate limiting, a cross-origin (CORS) allowlist,
+probes, API-key auth that fails closed, an upload-size limit, rate limiting, a cross-origin (CORS) allowlist,
 a 503 when torch is missing, and CPU and GPU Dockerfiles. The bundled demo
 serves torchvision's pretrained `deeplabv3_resnet50` semantic segmentation
 model: 21 classes (background plus the 20 Pascal VOC categories), trained by
 torchvision on the subset of COCO that contains those categories.
 
-- Tests: 67, CPU only, no downloads (see [Tests](#tests)). The committed log,
+- Tests: 77, CPU only, no downloads (see [Tests](#tests)). The committed log,
   `results/pytest.txt`, is older and records 63; `make test-log` rewrites it.
 - Probes: `/healthz` (liveness) and `/readyz` (readiness, 503 until the model
   is loaded).
@@ -79,15 +79,20 @@ on first use. Bottom: the two probes and what each reports.
   503s. A malformed setting (e.g. `MAX_IMAGE_SIDE=abc`, an unknown
   `MODEL_NAME`, a missing `WEIGHTS_PATH`, `WARM_START=maybe`) stops startup
   with an error instead.
-- **API-key auth with dev passthrough**: `X-API-Key` header, enforced only
-  when the `API_KEY` env var is set (constant-time comparison). Unset means
-  local dev mode, no auth; a warning is logged at startup.
+- **API-key auth that fails closed**: `X-API-Key` header, checked against
+  the `API_KEY` env var (constant-time comparison). With `API_KEY` unset,
+  `/predict` and `/model/info` answer 503 unless `AUTH_DISABLED=true`, which
+  is for local development and logs a warning at startup. A set `API_KEY` is
+  always enforced.
 - **Rate limiting**: slowapi; by default `/predict` 10/minute and
   `/model/info` 60/minute per client IP. The limits apply after the API-key
   check, so requests rejected with 401 are not counted (see Limitations).
-- **Upload bound**: images with more than `MAX_IMAGE_PIXELS` pixels are
-  rejected with 413 from the header, before decoding; `MAX_IMAGE_SIDE` then
-  bounds the size used for inference.
+- **Upload bounds**: a `POST /predict` with a `Content-Length` above
+  `MAX_UPLOAD_BYTES` (50 MB) gets 413 and one without `Content-Length`
+  (chunked) gets 411, from a middleware, before the multipart body is read.
+  Images with more than `MAX_IMAGE_PIXELS` pixels are rejected with 413 from
+  the image header, before decoding; `MAX_IMAGE_SIDE` then bounds the size
+  used for inference.
 - **CORS allowlist from env**: `ALLOWED_ORIGINS` comma-separated; defaults to
   localhost dev ports, not `*`.
 - **CPU + GPU images**: `Dockerfile` (python-slim, CPU torch wheels,
@@ -161,15 +166,11 @@ and boundaries (rate limits, pixel cap, side cap, CORS methods) are pinned by
 tests. Not covered: the pretrained-weight download, the Docker images and
 any cloud deployment.
 
-**The committed test log is out of date.** The suite has 67 tests.
-[results/pytest.txt](results/pytest.txt) is the output of the last recorded
-full run, `63 passed` with torch 2.15.0, torchvision 0.29.2, fastapi 0.168.0,
-Python 3.11 on macOS arm64, from before four tests were added (async probes,
-the queue wait in `inference_ms`, a second torchvision resize case, the error
-statuses in the OpenAPI schema) and two were made stricter (default settings,
-numeric class labels). To bring it up
-to date, run `make test-log` in the venv from the Quick start: it runs the
-suite and rewrites the file with the versions used.
+**The committed test log is out of date.** The suite has 77 tests;
+[results/pytest.txt](results/pytest.txt), the last recorded full run (`63
+passed`; torch 2.15.0, torchvision 0.29.2, fastapi 0.168.0, Python 3.11,
+macOS arm64), predates 14 of them. `make test-log`, in the venv from the
+Quick start, reruns the suite and rewrites the file with the versions used.
 
 ## Quick start
 
@@ -193,7 +194,7 @@ The service in Docker (needs internet for the 160 MB weights on the first
 prediction):
 
 ```bash
-cp .env.example .env        # optional; every entry in it is empty or commented out
+cp .env.example .env            # then set AUTH_DISABLED=true in .env for a local run
 docker compose up --build -d    # port 8080 must be free
 ```
 
@@ -254,7 +255,7 @@ of the same checkpoint).
 Tested on Python 3.11 (CI and the CPU image); other versions are not tested.
 
 ```bash
-make run                                 # uvicorn on port 8080, after the venv steps above
+make run                                 # uvicorn on port 8080 with AUTH_DISABLED=true, after the venv steps above
 ```
 
 On Linux x86_64, PyPI's torch is the CUDA build (several GB). CI and the CPU
@@ -319,10 +320,11 @@ requirements-dev.txt  runtime + test and lint dependencies
   any sender. Requests rejected with 401 are not counted, so the app does not
   throttle key guessing. Treat these limits as best-effort and enforce hard
   limits at the load balancer, WAF or API gateway.
-- There is no request-body size limit in the app: the multipart body is
-  received and parsed (spooled to a temporary file) before both the API-key
-  check and the pixel check, so unauthenticated requests are spooled too. Cap
-  the request size at the proxy.
+- The upload limit relies on `Content-Length`: uvicorn delivers no more body
+  than the header announces, and uploads without it are refused. Bodies
+  under `MAX_UPLOAD_BYTES` are still received and parsed (spooled to a
+  temporary file) before the API-key check, so unauthenticated requests up
+  to that size are spooled too; cap the request size at the proxy as well.
 - Concurrent requests each run a full forward pass and hold their own
   activation memory. `MAX_CONCURRENT_INFERENCES` (default 1) bounds this per
   process; there is no queue beyond waiting for a slot. Memory and latency
