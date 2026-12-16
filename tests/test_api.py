@@ -1040,3 +1040,37 @@ def test_upload_limit_answers_carry_cors_headers(monkeypatch, dummy_model):
     origin = app_main.ALLOWED_ORIGINS[0]
     resp = client.post("/predict", files=_png_upload(), headers={"Origin": origin})
     assert resp.status_code == 413 and resp.headers["access-control-allow-origin"] == origin
+
+
+# ============================================================
+# Docker and CI files
+# ============================================================
+
+
+@pytest.mark.parametrize("dockerfile", ["Dockerfile", "Dockerfile.gpu"])
+@pytest.mark.parametrize("port, expected", [(None, "8080"), ("9000", "9000")])
+def test_docker_command_listens_on_port(tmp_path, dockerfile, port, expected):
+    cmd_line = next(
+        line for line in (REPO_ROOT / dockerfile).read_text().splitlines() if line.startswith("CMD")
+    )
+    cmd = json.loads(cmd_line[len("CMD") :])
+    assert cmd[:2] == ["sh", "-c"]
+    fake = tmp_path / "uvicorn"  # stands in for uvicorn: prints its arguments
+    fake.write_text('#!/bin/sh\necho "$@"\n')
+    fake.chmod(0o755)
+    env = {"PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    if port:
+        env["PORT"] = port
+    out = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
+    assert out.stdout.split() == ["app.main:app", "--host", "0.0.0.0", "--port", expected]
+
+
+def test_ci_builds_and_smoke_tests_the_cpu_image():
+    workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    assert "\n  docker:\n" in workflow and "run: ./scripts/smoke_test.sh" in workflow
+    script = (REPO_ROOT / "scripts" / "smoke_test.sh").read_text()
+    for step in ("docker build", "random_weights.py", "-e PORT=9000", "/healthz", "/predict"):
+        assert step in script
+    assert os.access(REPO_ROOT / "scripts" / "smoke_test.sh", os.X_OK)
+    if shutil.which("bash"):
+        subprocess.run(["bash", "-n", str(REPO_ROOT / "scripts" / "smoke_test.sh")], check=True)

@@ -26,3 +26,10 @@ jobs:
         run: make lint
       - name: Test (dummy model, no weight download)
         run: make test
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the CPU image and smoke-test /healthz and /predict (random weights, no download)
+        run: ./scripts/smoke_test.sh

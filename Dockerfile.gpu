@@ -1,7 +1,7 @@
 # GPU inference image.
 #
 # Build: docker build -f Dockerfile.gpu -t cv-inference-gpu .
-# Run:   docker run --gpus all -p 8080:8080 cv-inference-gpu
+# Run:   docker run --gpus all -p 8080:8080 -e API_KEY=... cv-inference-gpu
 #
 # The base image is meant to ship CUDA builds of the torch and torchvision
 # versions pinned in requirements.txt; they are filtered out of requirements
@@ -36,4 +36,6 @@ ENV HOME=/home/appuser
 ENV PYTHONUNBUFFERED=1
 EXPOSE 8080
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
+# PORT is set by Cloud Run and similar platforms; 8080 otherwise. exec hands PID 1 (and SIGTERM)
+# to uvicorn.
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port \"${PORT:-8080}\""]

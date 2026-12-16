@@ -1,7 +1,7 @@
 # CPU inference image.
 #
 # Build: docker build -t cv-inference .
-# Run:   docker run -p 8080:8080 cv-inference
+# Run:   docker run -p 8080:8080 -e API_KEY=... cv-inference   (or -e AUTH_DISABLED=true locally)
 #
 # Notes:
 # - torch and torchvision come from https://download.pytorch.org/whl/cpu (CPU
@@ -35,4 +35,6 @@ ENV HOME=/home/appuser
 ENV PYTHONUNBUFFERED=1
 EXPOSE 8080
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
+# PORT is set by Cloud Run and similar platforms; 8080 otherwise. exec hands PID 1 (and SIGTERM)
+# to uvicorn.
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port \"${PORT:-8080}\""]
