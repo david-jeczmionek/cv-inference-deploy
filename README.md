@@ -10,20 +10,20 @@ serves torchvision's pretrained `deeplabv3_resnet50` semantic segmentation
 model: 21 classes (background plus the 20 Pascal VOC categories), trained by
 torchvision on the subset of COCO that contains those categories.
 
-- Tests: 63, CPU only, no downloads (see [Tests](#tests)).
+- Tests: CPU only, no downloads (see [Tests](#tests)).
 - Probes: `/healthz` (liveness) and `/readyz` (readiness, 503 until the model
   is loaded).
-- Not measured here: segmentation accuracy and latency benchmarks. The CPU
-  image was built and run after the torch 2.15 upgrade (see
-  [Reproducing the results](#reproducing-the-results)). The GPU image, the
-  first-request weight download and both cloud deployments are untested.
+- Not measured here: segmentation accuracy and latency. CI does not build
+  the Docker images and no image build is recorded in this repo, so build
+  the CPU image yourself to check it. The GPU image, the first-request weight
+  download and both cloud deployments are untested.
 
 ![The API's answer for one photo: input, returned class mask and the mask over the input](docs/images/example_prediction.png)
 
 *One `POST /predict?include_mask=true` to the CPU service on an Apple M3 Pro: the motorbike gets
-31.7% of the 741 x 497 pixels, everything else is background (0.5 s per request once the model is
-loaded). Made with `python examples/example_prediction.py <image>` against a running API. Photo:
-Middlebury 2014 stereo dataset, "Motorcycle" left view (Scharstein et al. 2014).*
+31.7% of the 741 x 497 pixels, everything else is background. Made with
+`python examples/example_prediction.py <image>` against a running API. Photo: Middlebury 2014
+stereo dataset, "Motorcycle" left view (Scharstein et al. 2014).*
 
 ## What it does
 
@@ -144,7 +144,7 @@ to exactly 1.
 ## Tests
 
 ```bash
-make test        # 63 tests, about 20 to 65 s on 3 CPU threads
+make test        # CPU only, no downloads
 ```
 
 `make test` sets `REQUIRE_MODEL_STACK=1`, so a broken torch install fails
@@ -157,16 +157,18 @@ and boundaries (rate limits, pixel cap, side cap, CORS methods) are pinned by
 tests. Not covered: the pretrained-weight download, the Docker images and
 any cloud deployment.
 
-Result of the last run (torch 2.15.0, torchvision 0.29.2, fastapi 0.168.0,
-Python 3.11, macOS arm64): `63 passed`; raw output in
-[results/pytest.txt](results/pytest.txt).
+[results/pytest.txt](results/pytest.txt) is the output of the last recorded
+full run, with the versions it used (torch 2.15.0, torchvision 0.29.2, fastapi
+0.168.0, Python 3.11, macOS arm64). It predates the tests added since for the
+async probes, the queue wait in `inference_ms`, the resize comparison and the
+default settings; `make test-log` runs the suite and rewrites the file.
 
 ## Quick start
 
 Prerequisites: Python 3.11 (the version CI tests; others are untested) and
 `make` for the tests; Docker with Compose v2 for the container. Tested on
-macOS arm64 (Apple M3 Pro). About 3 GB of disk for the venv and the CPU image
-(1.1 GB), 3 GB of RAM for the container, no GPU, no credentials.
+macOS arm64 (Apple M3 Pro). A few GB of disk for the venv and the CPU image,
+no GPU, no credentials.
 
 Tests, from `git clone` to a passing `make test`:
 
@@ -174,8 +176,8 @@ Tests, from `git clone` to a passing `make test`:
 git clone https://github.com/david-jeczmionek/cv-inference-deploy.git
 cd cv-inference-deploy
 python3.11 -m venv .venv && source .venv/bin/activate
-make install        # about 1.5 min: downloads torch and torchvision from PyPI
-make test           # 63 passed
+make install        # downloads torch and torchvision from PyPI
+make test
 make lint           # ruff check and ruff format --check
 ```
 
@@ -225,20 +227,19 @@ Interactive API docs: http://localhost:8080/docs
 
 ### Reproducing the results
 
-This repo has no accuracy or benchmark numbers. The claims it makes are the
-test count, the probe and auth behaviour, the container smoke run and the example figure.
+This repo has no accuracy or benchmark numbers. The claims it makes are that
+the tests pass, the probe and auth behaviour, and the example figure.
 
-| Claim | Command | Time (M3 Pro, 3 threads) | Needs |
-| ----- | ------- | ------------------------ | ----- |
-| 63 tests pass ([results/pytest.txt](results/pytest.txt)) | `make test` | 20 to 65 s of test time; a first run on a cold machine took about 4 min in total | Python 3.11 venv, PyPI access |
-| CPU image builds | `docker compose build` | about 1.5 min for the dependency layer with a warm base image | Docker, PyPI and download.pytorch.org |
-| `/healthz` 200, `/readyz` 503 then 200 after the first predict, 401 without the key and 200 with it | the `curl` commands above | first `/predict` about 7 s at 640 x 480 with 3 CPUs (single run, not a benchmark) | the 160 MB weights, or any `WEIGHTS_PATH` checkpoint |
-| Memory about 0.5 GiB after one 640 x 480 prediction | `docker stats --no-stream` | single reading, not a benchmark | as above |
-| Example figure at the top (`docs/images/example_prediction.png`) | `make run`, then `python examples/example_prediction.py <image> --out docs/images/example_prediction.png` | about 1 s per request after the model load | a running API with the weights |
+| Claim | Command | Needs |
+| ----- | ------- | ----- |
+| The tests pass ([results/pytest.txt](results/pytest.txt), the last recorded run) | `make test`; `make test-log` also rewrites the log | Python 3.11 venv, PyPI access |
+| `/healthz` 200, `/readyz` 503 then 200 after the first predict, 401 without the key and 200 with it (also covered by the tests) | the `curl` commands above | the weights, or any `WEIGHTS_PATH` checkpoint |
+| Example figure at the top (`docs/images/example_prediction.png`) | `make run`, then `python examples/example_prediction.py <image> --out docs/images/example_prediction.png` | a running API with the weights |
 
-Not run: the GPU image (`Dockerfile.gpu`, needs an NVIDIA GPU), the cloud
-deployments, and the weight download itself (the runs above used a local copy
-of the same checkpoint mounted into the container).
+Not recorded here: a build of either Docker image (`docker compose build`
+builds the CPU one; the GPU one needs an NVIDIA GPU), the cloud deployments,
+and the weight download itself (the example figure was made with a local copy
+of the same checkpoint).
 
 ### Local development (no Docker)
 
@@ -282,11 +283,11 @@ app/schemas.py        pydantic response models
 tests/test_api.py     API, config and checkpoint tests (CPU, no downloads)
 examples/             example_prediction.py: send an image to a running API, draw the mask
 docs/                 deployment notes (Cloud Run, ECS Fargate), customisation and settings
-results/pytest.txt    output of the last full test run
+results/pytest.txt    output of the last recorded full test run (make test-log)
 Dockerfile            CPU image (python:3.11-slim, CPU torch wheels, non-root)
 Dockerfile.gpu        GPU image (pytorch/pytorch CUDA runtime base)
 docker-compose.yml    local run of the CPU image
-Makefile              help, install, test, lint, format, run
+Makefile              help, install, test, test-log, lint, format, run
 pyproject.toml        ruff configuration
 .env.example          every setting, empty or commented out
 .github/workflows/    CI: make lint and make test on ubuntu-latest, Python 3.11
@@ -296,9 +297,12 @@ requirements-dev.txt  runtime + test and lint dependencies
 
 ## Limitations
 
-- CI runs the tests only. It does not build either Docker image. The CPU
-  image was built and run locally after the torch 2.15 upgrade; the GPU image
-  has not been built or run for this repo (no NVIDIA GPU available).
+- CI runs the tests only. It does not build either Docker image, and no
+  build of either image with the current pins is recorded in this repo. The
+  GPU base image tag (`pytorch/pytorch:2.15.0-cuda13.2-cudnn9-runtime`) has
+  not been pulled for this repo (no NVIDIA GPU available); check that it
+  exists and suits your driver, or pass another with
+  `--build-arg BASE_IMAGE=...`.
 - The rate limiter keeps counts in process memory and keys on the client IP.
   Each instance counts separately, and behind a load balancer uvicorn only
   trusts `X-Forwarded-For` from 127.0.0.1 by default, so all clients share one
@@ -314,7 +318,7 @@ requirements-dev.txt  runtime + test and lint dependencies
 - Concurrent requests each run a full forward pass and hold their own
   activation memory. `MAX_CONCURRENT_INFERENCES` (default 1) bounds this per
   process; there is no queue beyond waiting for a slot. Memory and latency
-  per request were not benchmarked; the only reading is in the table above.
+  per request are not measured in this repo.
 - With the default weights every new instance downloads about 160 MB from
   download.pytorch.org on its first request and needs outbound internet.
   Mount weights and set `WEIGHTS_PATH` to avoid this.
@@ -352,7 +356,7 @@ requirements-dev.txt  runtime + test and lint dependencies
   are subject to the Flickr Terms of Use.
 - **Example figure photo**: the "Motorcycle" left view of the Middlebury 2014 stereo dataset
   (https://vision.middlebury.edu/stereo/data/scenes2014/), used for research and shown with
-  attribution; the image itself is not in this repo.
+  attribution; the photo is in this repo only as part of that figure.
 - References:
   - Scharstein, D. et al. (2014). High-resolution stereo datasets with subpixel-accurate ground
     truth. GCPR 2014, LNCS 8753, 31-42.

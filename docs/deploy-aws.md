@@ -4,8 +4,8 @@ Fargate runs containers without managing EC2 instances. The flow: push the
 image to ECR, define a task, run it behind an Application Load Balancer.
 Placeholder values throughout: substitute your account ID and region.
 
-Not deployed as part of this repo, and the images were not rebuilt for the
-torch 2.15 upgrade. Sizing and timing statements are estimates; measure them
+Not deployed as part of this repo, and no build of the images is recorded in
+it. Sizing and timing statements are estimates; measure them
 in your own account.
 
 ## Push to ECR

@@ -4,8 +4,8 @@ Cloud Run runs any container listening on `$PORT`, scales to zero and bills
 per request. The notes below use placeholder values: substitute your own
 project ID and region.
 
-Not deployed as part of this repo, and the images were not rebuilt for the
-torch 2.15 upgrade. Sizing and timing statements are estimates; measure them
+Not deployed as part of this repo, and no build of the images is recorded in
+it. Sizing and timing statements are estimates; measure them
 in your own account.
 
 ## Build and push

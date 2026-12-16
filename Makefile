@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help install test lint format run
+.PHONY: help install test test-log lint format run
 
 help:  ## List the available targets
 	@grep -E '^[a-z_-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
@@ -11,6 +11,16 @@ install:  ## Install runtime and test dependencies
 # the suite instead of skipping the model tests.
 test:  ## Run the test suite
 	REQUIRE_MODEL_STACK=1 python -m pytest
+
+# results/pytest.txt: the Python and package versions, the command, then the
+# test output with the clone's path shortened to the repository name.
+test-log:  ## Run the test suite and save versions and output to results/pytest.txt
+	@{ python --version; \
+	  python -m pip list 2>/dev/null | grep -iE '^(fastapi|httpx2|numpy|pillow|pydantic|pytest|python-multipart|slowapi|starlette|torch|torchvision|uvicorn) '; \
+	  echo 'REQUIRE_MODEL_STACK=1 python -m pytest'; } > results/pytest.txt
+	@REQUIRE_MODEL_STACK=1 python -m pytest > results/pytest.out 2>&1; status=$$?; \
+	  sed 's|$(CURDIR)|$(notdir $(CURDIR))|g' results/pytest.out >> results/pytest.txt; \
+	  rm -f results/pytest.out; tail -n 1 results/pytest.txt; exit $$status
 
 lint:  ## Check style with ruff (lint rules and formatting)
 	python -m ruff check .
