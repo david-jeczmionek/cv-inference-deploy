@@ -9,6 +9,7 @@ broken torch install fail instead.
 """
 
 import io
+import json
 import os
 import subprocess
 import sys
@@ -557,14 +558,29 @@ def test_load_weights_rejects_unknown_suffix(tmp_path):
 # ============================================================
 
 
-def test_documented_defaults(monkeypatch):
-    # Module constants are read at import, so check the values this session got.
-    for name in ("PREDICT_RATE_LIMIT", "INFO_RATE_LIMIT", "MAX_IMAGE_PIXELS", "MAX_IMAGE_SIDE"):
-        monkeypatch.delenv(name, raising=False)
-    if not os.environ.get("PREDICT_RATE_LIMIT"):
-        assert app_main.PREDICT_RATE_LIMIT == "10/minute"
-        assert app_main.INFO_RATE_LIMIT == "60/minute"
-        assert app_main.MAX_IMAGE_PIXELS == 50_000_000
+def test_documented_defaults():
+    # The settings are read at import, so read them in a fresh interpreter without them set.
+    names = ("PREDICT_RATE_LIMIT", "INFO_RATE_LIMIT", "MAX_IMAGE_PIXELS", "MAX_IMAGE_SIDE")
+    env = {k: v for k, v in os.environ.items() if k not in names}
+    script = (
+        "import json\n"
+        "from app import main\n"
+        "side = main.model_module.MAX_SIDE if main.TORCH_AVAILABLE else None\n"
+        "print(json.dumps([main.PREDICT_RATE_LIMIT, main.INFO_RATE_LIMIT,"
+        " main.MAX_IMAGE_PIXELS, side]))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=REPO_ROOT,
+        env={**env, "OMP_NUM_THREADS": "1"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    rate, info_rate, pixels, side = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert (rate, info_rate, pixels) == ("10/minute", "60/minute", 50_000_000)
+    assert side == (1024 if app_main.TORCH_AVAILABLE else None)
 
 
 def test_predict_accepts_image_at_pixel_cap(monkeypatch, dummy_model):
@@ -635,7 +651,12 @@ def test_preprocess_matches_hand_computed_normalisation():
 
 
 @requires_model_stack
-def test_preprocess_matches_torchvision_transform():
+@pytest.mark.parametrize("size", [(780, 520), (2048, 1040)])
+def test_preprocess_matches_torchvision_transform(size):
+    # torchvision resizes the shorter side to 520; this app caps the longer side at
+    # MAX_IMAGE_SIDE (1024). The two agree where both give the same size: 780 x 520 is kept by
+    # both (conversion and normalisation only), and 2048 x 1040 becomes 1024 x 520 in both, so
+    # the resize itself is compared too.
     import numpy as np
     import torch
     from PIL import Image
@@ -643,10 +664,14 @@ def test_preprocess_matches_torchvision_transform():
 
     from app import model as model_module
 
+    assert model_module.MAX_SIDE == 1024
     rng = np.random.default_rng(0)
-    img = Image.fromarray(rng.integers(0, 256, (520, 780, 3), dtype=np.uint8))
+    w, h = size
+    img = Image.fromarray(rng.integers(0, 256, (h, w, 3), dtype=np.uint8))
     ref = DeepLabV3_ResNet50_Weights.COCO_WITH_VOC_LABELS_V1.transforms()(img).unsqueeze(0)
-    assert torch.allclose(model_module._preprocess(img)[0], ref, atol=1e-5)
+    tensor, out_size = model_module._preprocess(img)
+    assert out_size == (min(w, 1024), 520) and tensor.shape == ref.shape
+    assert torch.allclose(tensor, ref, atol=1e-5)
 
 
 def test_predict_maps_classes_by_pixel_content(monkeypatch, dummy_model):
@@ -709,10 +734,22 @@ def test_palette_keeps_background_black_and_classes_distinct():
 
 
 def test_class_with_index_beyond_names_gets_numeric_label(monkeypatch, dummy_model):
+    import torch
+
+    class TwoClasses(torch.nn.Module):
+        """Left half class 0, right half class 1, which has no name."""
+
+        def forward(self, x):
+            n, _, h, w = x.shape
+            logits = torch.zeros(n, 2, h, w)
+            logits[:, 0, :, : w // 2] = 1.0
+            logits[:, 1, :, w // 2 :] = 1.0
+            return {"out": logits}
+
     monkeypatch.setattr(dummy_model, "CLASS_NAMES", ["only"])
-    monkeypatch.setattr(dummy_model, "_model", _dummy_seg(2))
-    # class 0 is "only"; no pixel is class 1, so check the mapping directly
-    assert client.post("/predict", files=_png_upload()).json()["class_histogram"] == {"only": 1.0}
+    monkeypatch.setattr(dummy_model, "_model", TwoClasses().eval())
+    histogram = client.post("/predict", files=_png_upload(32, 24)).json()["class_histogram"]
+    assert histogram == {"only": 0.5, "1": 0.5}
 
 
 @requires_model_stack
@@ -790,6 +827,7 @@ def test_lazy_load_failure_is_503_and_reported_by_readyz(monkeypatch, fresh_mode
     assert ready.status_code == 503 and "load failed" in ready.json()["detail"]
 
 
+@requires_model_stack
 def test_pt_checkpoint_is_accepted(tmp_path):
     import torch
 
