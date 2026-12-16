@@ -19,7 +19,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 
 def post_image(url: str, path: Path, api_key: str | None) -> dict:
@@ -102,7 +102,9 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("example_prediction.png"))
     a = ap.parse_args()
     result = post_image(a.url, a.image, a.api_key)
-    figure(Image.open(a.image), result).save(a.out)
+    # The API applies the EXIF orientation before inference; do the same so a phone photo's
+    # input panel lines up with the returned mask.
+    figure(ImageOps.exif_transpose(Image.open(a.image)), result).save(a.out)
     print(json.dumps({k: v for k, v in result.items() if k != "mask_png_base64"}, indent=1))
     print(f"wrote {a.out}")
 
