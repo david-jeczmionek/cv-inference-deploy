@@ -544,6 +544,55 @@ def test_finetuned_checkpoint_with_aux_head_and_custom_classes(
     assert info["num_classes"] == 3 and info["classes"] == ["sky", "road", "car"]
 
 
+@requires_model_stack
+def test_torchscript_model_matches_eager_at_two_input_sizes():
+    import torch
+    from torchvision.models.segmentation import deeplabv3_resnet50
+
+    from app import model as model_module
+
+    torch.manual_seed(0)
+    eager = deeplabv3_resnet50(weights=None, weights_backbone=None, num_classes=21).eval()
+    compiled = model_module.to_torchscript(eager)
+    assert isinstance(compiled, torch.jit.ScriptModule)
+    for shape in [(1, 3, 96, 128), (1, 3, 75, 113)]:  # scripting keeps the size dynamic
+        x = torch.randn(shape)
+        with torch.inference_mode():
+            a, b = eager(x)["out"], compiled(x)["out"]
+        assert a.shape == b.shape and torch.allclose(a, b, atol=1e-4, rtol=1e-4)
+        assert (a.argmax(1) == b.argmax(1)).float().mean() > 0.999
+
+
+def test_random_weights_script_serves_with_and_without_torchscript(
+    tmp_path, monkeypatch, fresh_model_state
+):
+    import torch
+
+    path = tmp_path / "random.pth"
+    env = {**os.environ, "MODEL_NAME": "deeplabv3_mobilenet_v3_large"}
+    env.pop("WEIGHTS_PATH", None)
+    out = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "random_weights.py"), str(path)],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert out.returncode == 0, out.stderr
+    monkeypatch.setenv("MODEL_NAME", "deeplabv3_mobilenet_v3_large")
+    monkeypatch.setenv("WEIGHTS_PATH", str(path))
+    upload = _png_upload(64, 48)
+    histograms = {}
+    for torchscript in (False, True):
+        monkeypatch.setattr(fresh_model_state, "TORCHSCRIPT", torchscript)
+        monkeypatch.setattr(fresh_model_state, "_model", None)
+        model = fresh_model_state.get_model()
+        assert isinstance(model, torch.jit.ScriptModule) == torchscript
+        resp = client.post("/predict", files=upload)
+        assert resp.status_code == 200, resp.text
+        histograms[torchscript] = resp.json()["class_histogram"]
+    assert histograms[True] == pytest.approx(histograms[False], abs=1e-3)
+
+
 def test_pretrained_path_rejects_non_voc_class_count(monkeypatch, fresh_model_state):
     monkeypatch.delenv("WEIGHTS_PATH", raising=False)
     monkeypatch.setattr(fresh_model_state, "CLASS_NAMES", ["a", "b"])

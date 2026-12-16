@@ -26,6 +26,7 @@ import io
 import logging
 import threading
 import time
+import warnings
 from collections.abc import Callable
 from pathlib import Path
 
@@ -87,6 +88,9 @@ if _TORCH_THREADS:
 # Each concurrent forward pass holds its own activations, so memory and CPU
 # scale with concurrency. Requests beyond the cap wait, then get a 503.
 MAX_CONCURRENT_INFERENCES = env_int("MAX_CONCURRENT_INFERENCES", 1)
+# TORCHSCRIPT=true serves the model compiled with torch.jit (scripted, frozen, optimised for
+# inference) when it runs on the CPU. Speed and agreement with eager mode: results/latency.json.
+TORCHSCRIPT = env_bool("TORCHSCRIPT")
 INFERENCE_QUEUE_TIMEOUT_S = env_int("INFERENCE_QUEUE_TIMEOUT_S", 30)
 _inference_slots = threading.BoundedSemaphore(MAX_CONCURRENT_INFERENCES)
 
@@ -293,6 +297,11 @@ def _load_model() -> torch.nn.Module:
 
     model.eval()
     model.to(device)
+    if TORCHSCRIPT:
+        if device.type == "cpu":
+            model = to_torchscript(model)
+        else:
+            logger.warning("TORCHSCRIPT applies to the CPU only; serving eager on %s", device)
 
     _device = device
     _model_name = name
@@ -300,6 +309,17 @@ def _load_model() -> torch.nn.Module:
     _load_error = None
     logger.info("Model %s ready on %s", name, device)
     return _model
+
+
+def to_torchscript(model: torch.nn.Module) -> torch.jit.ScriptModule:
+    """The eval-mode model scripted, frozen (weights folded in as constants)
+    and passed through optimize_for_inference. Scripting keeps the input size
+    dynamic, unlike tracing. torch 2.x marks torch.jit as deprecated in favour
+    of torch.compile and torch.export, so that warning is silenced here."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r".*torch\.jit\.\w+. is deprecated")
+        scripted = torch.jit.script(model)
+        return torch.jit.optimize_for_inference(torch.jit.freeze(scripted))
 
 
 def is_loaded() -> bool:

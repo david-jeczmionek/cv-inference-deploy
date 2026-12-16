@@ -46,6 +46,7 @@ and a malformed value stops startup with an error.
 | `MAX_CONCURRENT_INFERENCES` | `1`              | Simultaneous forward passes per process              |
 | `INFERENCE_QUEUE_TIMEOUT_S` | `30`             | Seconds a request waits for a slot before a 503      |
 | `TORCH_NUM_THREADS`   | *(torch default)*      | Cap on torch CPU threads                             |
+| `TORCHSCRIPT`         | *(empty = false)*      | `true` serves the model scripted and frozen with `torch.jit` on the CPU (eager elsewhere) |
 | `MAX_IMAGE_SIDE`      | `1024`                 | Longest side (px) used for inference                 |
 | `MAX_IMAGE_PIXELS`    | `50000000` (50 million) | Larger uploads are rejected with 413 before decoding |
 | `PREDICT_RATE_LIMIT`  | `10/minute`            | Per-client-IP limit on `/predict`                    |
