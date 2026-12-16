@@ -19,7 +19,7 @@
    the preprocessing assumes 8-bit RGB with ImageNet mean and standard
    deviation; a checkpoint trained otherwise needs a change in `_preprocess()`.
 3. **A different architecture entirely**: replace the factory call inside
-   `get_model()` with your own model class, and adjust `predict()` /
+   `_load_model()` with your own model class, and adjust `predict()` /
    `_preprocess()` for your input pipeline and output head (classification,
    detection, ...). Set `CLASS_NAMES` (or edit `VOC_CLASSES`) for your label
    set, and update `app/schemas.py` if the response shape changes. Probes,
