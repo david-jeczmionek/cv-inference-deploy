@@ -544,6 +544,42 @@ def test_finetuned_checkpoint_with_aux_head_and_custom_classes(
     assert info["num_classes"] == 3 and info["classes"] == ["sky", "road", "car"]
 
 
+@pytest.mark.parametrize("serial", [True, False])
+def test_forward_passes_run_one_at_a_time_on_serial_devices(monkeypatch, dummy_model, serial):
+    """MPS is in SERIAL_DEVICES; here the CPU stands in for it, so the test runs anywhere."""
+    import threading
+    import time
+
+    import torch
+
+    active, most = [0], [0]
+    lock = threading.Lock()
+
+    class SlowSeg(torch.nn.Module):
+        def forward(self, x):
+            with lock:
+                active[0] += 1
+                most[0] = max(most[0], active[0])
+            time.sleep(0.05)
+            with lock:
+                active[0] -= 1
+            return {"out": torch.zeros(x.shape[0], 2, *x.shape[2:])}
+
+    assert "mps" in dummy_model.SERIAL_DEVICES
+    monkeypatch.setattr(dummy_model, "_model", SlowSeg())
+    monkeypatch.setattr(dummy_model, "_inference_slots", threading.BoundedSemaphore(4))
+    monkeypatch.setattr(dummy_model, "SERIAL_DEVICES", frozenset({"cpu"} if serial else ()))
+    from PIL import Image
+
+    image = Image.new("RGB", (32, 24))
+    threads = [threading.Thread(target=dummy_model.predict, args=(image,)) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert (most[0] == 1) is serial
+
+
 @requires_model_stack
 def test_torchscript_model_matches_eager_at_two_input_sizes():
     import torch

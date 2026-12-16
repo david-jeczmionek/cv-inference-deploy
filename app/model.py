@@ -21,6 +21,7 @@ still opens immediately and /readyz turns 200 once the model is in memory.
 """
 
 import base64
+import contextlib
 import inspect
 import io
 import logging
@@ -93,6 +94,11 @@ MAX_CONCURRENT_INFERENCES = env_int("MAX_CONCURRENT_INFERENCES", 1)
 TORCHSCRIPT = env_bool("TORCHSCRIPT")
 INFERENCE_QUEUE_TIMEOUT_S = env_int("INFERENCE_QUEUE_TIMEOUT_S", 30)
 _inference_slots = threading.BoundedSemaphore(MAX_CONCURRENT_INFERENCES)
+# PyTorch's MPS backend is not safe for forward passes from several threads at once: without
+# this lock, 2 or 4 threads hung or crashed the process (results/latency.json, mps_without_lock).
+# On these devices the forward passes run one at a time, whatever MAX_CONCURRENT_INFERENCES says.
+SERIAL_DEVICES = frozenset({"mps"})
+_serial_forward = threading.Lock()
 
 
 class InferenceBusy(RuntimeError):
@@ -302,6 +308,13 @@ def _load_model() -> torch.nn.Module:
             model = to_torchscript(model)
         else:
             logger.warning("TORCHSCRIPT applies to the CPU only; serving eager on %s", device)
+    if device.type in SERIAL_DEVICES and MAX_CONCURRENT_INFERENCES > 1:
+        logger.warning(
+            "%s runs one forward pass at a time; MAX_CONCURRENT_INFERENCES=%d only lets requests "
+            "queue for it",
+            device,
+            MAX_CONCURRENT_INFERENCES,
+        )
 
     _device = device
     _model_name = name
@@ -450,10 +463,10 @@ def _predict(image: Image.Image, include_mask: bool) -> dict:
     """
     model = get_model()
     tensor, (w, h) = _preprocess(image)
-    tensor = tensor.to(_device)
-
-    output = model(tensor)["out"]  # [1, C, H, W] logits
-    class_map = output.argmax(dim=1).squeeze(0).cpu().numpy()  # [H, W]
+    serial = _device.type in SERIAL_DEVICES
+    with _serial_forward if serial else contextlib.nullcontext():
+        output = model(tensor.to(_device))["out"]  # [1, C, H, W] logits
+        class_map = output.argmax(dim=1).squeeze(0).cpu().numpy()  # [H, W]
 
     total = class_map.size
     histogram = {}
