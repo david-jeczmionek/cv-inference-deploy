@@ -94,8 +94,9 @@ probe, concurrency and Docker-command behaviour each have their own tests. `make
 `REQUIRE_MODEL_STACK=1`, so a broken torch install fails the run instead of skipping the model
 tests.
 
-[results/pytest.txt](results/pytest.txt) is the last recorded full run: 63 tests with torch
-2.15.0, before the other 30 were added. `make test-log` reruns the suite and rewrites it.
+[results/pytest.txt](results/pytest.txt) is a full run of all 93 tests in a fresh Python 3.11
+venv with the exact pins of `requirements-dev.txt` (torch 2.15.0). `make test-log` reruns the
+suite and rewrites it, with the clone's path shortened to the repository name.
 
 ## Quick start
 
