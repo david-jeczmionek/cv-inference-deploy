@@ -10,7 +10,8 @@ serves torchvision's pretrained `deeplabv3_resnet50` semantic segmentation
 model: 21 classes (background plus the 20 Pascal VOC categories), trained by
 torchvision on the subset of COCO that contains those categories.
 
-- Tests: CPU only, no downloads (see [Tests](#tests)).
+- Tests: 67, CPU only, no downloads (see [Tests](#tests)). The committed log,
+  `results/pytest.txt`, is older and records 63; `make test-log` rewrites it.
 - Probes: `/healthz` (liveness) and `/readyz` (readiness, 503 until the model
   is loaded).
 - Not measured here: segmentation accuracy and latency. CI does not build
@@ -160,11 +161,15 @@ and boundaries (rate limits, pixel cap, side cap, CORS methods) are pinned by
 tests. Not covered: the pretrained-weight download, the Docker images and
 any cloud deployment.
 
+**The committed test log is out of date.** The suite has 67 tests.
 [results/pytest.txt](results/pytest.txt) is the output of the last recorded
-full run, with the versions it used (torch 2.15.0, torchvision 0.29.2, fastapi
-0.168.0, Python 3.11, macOS arm64). It predates the tests added since for the
-async probes, the queue wait in `inference_ms`, the resize comparison and the
-default settings; `make test-log` runs the suite and rewrites the file.
+full run, `63 passed` with torch 2.15.0, torchvision 0.29.2, fastapi 0.168.0,
+Python 3.11 on macOS arm64, from before four tests were added (async probes,
+the queue wait in `inference_ms`, a second torchvision resize case, the error
+statuses in the OpenAPI schema) and two were made stricter (default settings,
+numeric class labels). To bring it up
+to date, run `make test-log` in the venv from the Quick start: it runs the
+suite and rewrites the file with the versions used.
 
 ## Quick start
 
