@@ -1,0 +1,375 @@
+{
+ "what": "app.model.predict on a 1600 x 1200 input, deeplabv3_resnet50, random weights",
+ "torch": "2.14.1",
+ "torchvision": "0.29.1",
+ "python": "3.11.8",
+ "machine": "Darwin arm64, 11 cores",
+ "warmup_calls_per_thread": 2,
+ "timed_calls_per_thread": 10,
+ "load_average_before": [
+  7.94,
+  11.95,
+  26.6
+ ],
+ "torchscript_agreement": {
+  "input_shape": [
+   1,
+   3,
+   384,
+   512
+  ],
+  "max_abs_logit_diff": 2.193450927734375e-05,
+  "same_label_share": 0.9999949336051941,
+  "forward_p50_ms": {
+   "eager": 621.5,
+   "torchscript": 648.8
+  },
+  "eager_over_torchscript": 0.96,
+  "torch_threads": 5
+ },
+ "configs": [
+  {
+   "device": "cpu",
+   "mode": "eager",
+   "max_image_side": 256,
+   "concurrency": 1,
+   "inference_size": [
+    256,
+    192
+   ],
+   "requests": 10,
+   "p50_ms": 176.4,
+   "p95_ms": 225.7,
+   "throughput_per_s": 5.61,
+   "peak_rss_mb": 836.0,
+   "load_s": 0.49,
+   "torch_threads": 5
+  },
+  {
+   "device": "cpu",
+   "mode": "torchscript",
+   "max_image_side": 256,
+   "concurrency": 1,
+   "inference_size": [
+    256,
+    192
+   ],
+   "requests": 10,
+   "p50_ms": 191.0,
+   "p95_ms": 202.7,
+   "throughput_per_s": 5.38,
+   "peak_rss_mb": 901.0,
+   "load_s": 1.05,
+   "torch_threads": 5
+  },
+  {
+   "device": "mps",
+   "mode": "eager",
+   "max_image_side": 256,
+   "concurrency": 1,
+   "inference_size": [
+    256,
+    192
+   ],
+   "requests": 10,
+   "p50_ms": 38.9,
+   "p95_ms": 41.7,
+   "throughput_per_s": 25.4,
+   "peak_rss_mb": 689.0,
+   "load_s": 0.92,
+   "torch_threads": 5
+  },
+  {
+   "device": "cpu",
+   "mode": "eager",
+   "max_image_side": 512,
+   "concurrency": 1,
+   "inference_size": [
+    512,
+    384
+   ],
+   "requests": 10,
+   "p50_ms": 880.3,
+   "p95_ms": 1055.6,
+   "throughput_per_s": 1.14,
+   "peak_rss_mb": 1111.0,
+   "load_s": 0.49,
+   "torch_threads": 5
+  },
+  {
+   "device": "cpu",
+   "mode": "torchscript",
+   "max_image_side": 512,
+   "concurrency": 1,
+   "inference_size": [
+    512,
+    384
+   ],
+   "requests": 10,
+   "p50_ms": 705.6,
+   "p95_ms": 914.9,
+   "throughput_per_s": 1.34,
+   "peak_rss_mb": 1125.0,
+   "load_s": 1.05,
+   "torch_threads": 5
+  },
+  {
+   "device": "mps",
+   "mode": "eager",
+   "max_image_side": 512,
+   "concurrency": 1,
+   "inference_size": [
+    512,
+    384
+   ],
+   "requests": 10,
+   "p50_ms": 151.2,
+   "p95_ms": 157.6,
+   "throughput_per_s": 6.7,
+   "peak_rss_mb": 714.0,
+   "load_s": 0.95,
+   "torch_threads": 5
+  },
+  {
+   "device": "cpu",
+   "mode": "eager",
+   "max_image_side": 768,
+   "concurrency": 1,
+   "inference_size": [
+    768,
+    576
+   ],
+   "requests": 10,
+   "p50_ms": 1586.2,
+   "p95_ms": 1623.8,
+   "throughput_per_s": 0.63,
+   "peak_rss_mb": 1727.0,
+   "load_s": 0.5,
+   "torch_threads": 5
+  },
+  {
+   "device": "cpu",
+   "mode": "torchscript",
+   "max_image_side": 768,
+   "concurrency": 1,
+   "inference_size": [
+    768,
+    576
+   ],
+   "requests": 10,
+   "p50_ms": 1488.0,
+   "p95_ms": 1594.0,
+   "throughput_per_s": 0.68,
+   "peak_rss_mb": 1657.0,
+   "load_s": 1.05,
+   "torch_threads": 5
+  },
+  {
+   "device": "mps",
+   "mode": "eager",
+   "max_image_side": 768,
+   "concurrency": 1,
+   "inference_size": [
+    768,
+    576
+   ],
+   "requests": 10,
+   "p50_ms": 308.0,
+   "p95_ms": 330.7,
+   "throughput_per_s": 3.21,
+   "peak_rss_mb": 735.0,
+   "load_s": 0.74,
+   "torch_threads": 5
+  },
+  {
+   "device": "cpu",
+   "mode": "eager",
+   "max_image_side": 1024,
+   "concurrency": 1,
+   "inference_size": [
+    1024,
+    768
+   ],
+   "requests": 10,
+   "p50_ms": 2561.4,
+   "p95_ms": 2871.3,
+   "throughput_per_s": 0.39,
+   "peak_rss_mb": 2432.0,
+   "load_s": 0.5,
+   "torch_threads": 5
+  },
+  {
+   "device": "cpu",
+   "mode": "torchscript",
+   "max_image_side": 1024,
+   "concurrency": 1,
+   "inference_size": [
+    1024,
+    768
+   ],
+   "requests": 10,
+   "p50_ms": 2725.9,
+   "p95_ms": 2931.8,
+   "throughput_per_s": 0.37,
+   "peak_rss_mb": 2334.0,
+   "load_s": 0.92,
+   "torch_threads": 5
+  },
+  {
+   "device": "mps",
+   "mode": "eager",
+   "max_image_side": 1024,
+   "concurrency": 1,
+   "inference_size": [
+    1024,
+    768
+   ],
+   "requests": 10,
+   "p50_ms": 734.1,
+   "p95_ms": 803.0,
+   "throughput_per_s": 1.38,
+   "peak_rss_mb": 736.0,
+   "load_s": 0.83,
+   "torch_threads": 5
+  },
+  {
+   "device": "cpu",
+   "mode": "eager",
+   "max_image_side": 512,
+   "concurrency": 2,
+   "inference_size": [
+    512,
+    384
+   ],
+   "requests": 20,
+   "p50_ms": 1117.8,
+   "p95_ms": 1250.9,
+   "throughput_per_s": 1.76,
+   "peak_rss_mb": 1563.0,
+   "load_s": 0.53,
+   "torch_threads": 5
+  },
+  {
+   "device": "cpu",
+   "mode": "torchscript",
+   "max_image_side": 512,
+   "concurrency": 2,
+   "inference_size": [
+    512,
+    384
+   ],
+   "requests": 20,
+   "p50_ms": 1094.2,
+   "p95_ms": 1270.4,
+   "throughput_per_s": 1.76,
+   "peak_rss_mb": 1621.0,
+   "load_s": 0.98,
+   "torch_threads": 5
+  },
+  {
+   "device": "mps",
+   "mode": "eager",
+   "max_image_side": 512,
+   "concurrency": 2,
+   "inference_size": [
+    512,
+    384
+   ],
+   "requests": 20,
+   "p50_ms": 497.8,
+   "p95_ms": 571.0,
+   "throughput_per_s": 4.18,
+   "peak_rss_mb": 756.0,
+   "load_s": 1.18,
+   "torch_threads": 5
+  },
+  {
+   "device": "cpu",
+   "mode": "eager",
+   "max_image_side": 512,
+   "concurrency": 4,
+   "inference_size": [
+    512,
+    384
+   ],
+   "requests": 40,
+   "p50_ms": 1973.4,
+   "p95_ms": 2501.6,
+   "throughput_per_s": 1.93,
+   "peak_rss_mb": 2283.0,
+   "load_s": 0.56,
+   "torch_threads": 5
+  },
+  {
+   "device": "cpu",
+   "mode": "torchscript",
+   "max_image_side": 512,
+   "concurrency": 4,
+   "inference_size": [
+    512,
+    384
+   ],
+   "requests": 40,
+   "p50_ms": 2051.7,
+   "p95_ms": 2365.2,
+   "throughput_per_s": 1.89,
+   "peak_rss_mb": 2298.0,
+   "load_s": 1.01,
+   "torch_threads": 5
+  },
+  {
+   "device": "mps",
+   "mode": "eager",
+   "max_image_side": 512,
+   "concurrency": 4,
+   "inference_size": [
+    512,
+    384
+   ],
+   "requests": 40,
+   "p50_ms": 664.9,
+   "p95_ms": 881.3,
+   "throughput_per_s": 5.8,
+   "peak_rss_mb": 752.0,
+   "load_s": 0.93,
+   "torch_threads": 5
+  }
+ ],
+ "mps_without_lock": [
+  {
+   "concurrency": 2,
+   "attempt": 1,
+   "outcome": "no result after 180 s (killed)"
+  },
+  {
+   "concurrency": 2,
+   "attempt": 2,
+   "outcome": "no result after 180 s (killed)"
+  },
+  {
+   "concurrency": 2,
+   "attempt": 3,
+   "outcome": "exit status -11"
+  },
+  {
+   "concurrency": 4,
+   "attempt": 1,
+   "outcome": "exit status -11"
+  },
+  {
+   "concurrency": 4,
+   "attempt": 2,
+   "outcome": "exit status -11"
+  },
+  {
+   "concurrency": 4,
+   "attempt": 3,
+   "outcome": "exit status -11"
+  }
+ ],
+ "load_average_after": [
+  6.47,
+  7.69,
+  15.97
+ ]
+}
