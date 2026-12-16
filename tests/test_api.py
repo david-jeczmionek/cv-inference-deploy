@@ -175,6 +175,20 @@ def test_readyz_503_before_model_loaded(monkeypatch):
     assert body["detail"]
 
 
+def test_probes_do_not_wait_for_a_worker_thread(monkeypatch):
+    # /predict runs in the worker threads and can hold one for INFERENCE_QUEUE_TIMEOUT_S while it
+    # waits for an inference slot. The probes must answer even when every thread is taken, so they
+    # must not need one: fail any use of the pool while they run.
+    import fastapi.routing
+
+    def no_threads(*args, **kwargs):
+        raise AssertionError("a probe used the worker thread pool")
+
+    monkeypatch.setattr(fastapi.routing, "run_in_threadpool", no_threads)
+    assert client.get("/healthz").status_code == 200
+    assert client.get("/readyz").status_code in (200, 503)
+
+
 # ============================================================
 # Auth
 # ============================================================

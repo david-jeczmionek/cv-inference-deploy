@@ -166,8 +166,14 @@ app.add_middleware(
 # ============================================================
 
 
+# The probes are async so they run on the event loop. A sync endpoint would wait for one of the
+# worker threads that /predict uses, and /predict can hold a thread for up to
+# INFERENCE_QUEUE_TIMEOUT_S while it waits for an inference slot; under load the probes would then
+# time out and the platform would restart a healthy instance.
+
+
 @app.get("/healthz", response_model=HealthResponse, tags=["probes"])
-def healthz() -> HealthResponse:
+async def healthz() -> HealthResponse:
     """Liveness probe. 200 whenever the process is up, never checks the model."""
     return HealthResponse(status="ok")
 
@@ -178,7 +184,7 @@ def healthz() -> HealthResponse:
     responses={503: {"model": ReadyResponse}},
     tags=["probes"],
 )
-def readyz():
+async def readyz():
     """Readiness probe. 503 until the model is in memory: until the first
     /predict in lazy mode, until the background load finishes with
     WARM_START=true."""
