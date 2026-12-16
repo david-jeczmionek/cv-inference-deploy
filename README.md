@@ -20,10 +20,13 @@ torchvision on the subset of COCO that contains those categories.
 
 ![The API's answer for one photo: input, returned class mask and the mask over the input](docs/images/example_prediction.png)
 
-*One `POST /predict?include_mask=true` to the CPU service on an Apple M3 Pro: the motorbike gets
-31.7% of the 741 x 497 pixels, everything else is background. Made with
-`python examples/example_prediction.py <image>` against a running API. Photo: Middlebury 2014
-stereo dataset, "Motorcycle" left view (Scharstein et al. 2014).*
+*One `POST /predict?include_mask=true` to the API on an Apple M3 Pro: the motorbike gets 31.7% of
+the 741 x 497 pixels, everything else is background. Made with
+`python examples/example_prediction.py <image>` against a running API. Which device the model ran
+on was not recorded: `make run` on Apple silicon uses MPS (`select_device()` prefers CUDA, then
+MPS, then the CPU), the Docker image the CPU. Photo: Middlebury 2014 stereo dataset, "Motorcycle"
+left view (Scharstein et al. 2014); it is not covered by this repo's MIT licence (see
+[Data sources and licences](#data-sources-and-licences)).*
 
 ## What it does
 
@@ -355,8 +358,10 @@ requirements-dev.txt  runtime + test and lint dependencies
   the 20 Pascal VOC categories. COCO annotations are CC BY 4.0; the images
   are subject to the Flickr Terms of Use.
 - **Example figure photo**: the "Motorcycle" left view of the Middlebury 2014 stereo dataset
-  (https://vision.middlebury.edu/stereo/data/scenes2014/), used for research and shown with
-  attribution; the photo is in this repo only as part of that figure.
+  (https://vision.middlebury.edu/stereo/data/scenes2014/; cite Scharstein et al. 2014), used for
+  research and shown with attribution. It is in this repo only as part of
+  `docs/images/example_prediction.png` and is not covered by the MIT licence; this repo records no
+  other licence for it, so check the dataset's terms before reusing the figure.
 - References:
   - Scharstein, D. et al. (2014). High-resolution stereo datasets with subpixel-accurate ground
     truth. GCPR 2014, LNCS 8753, 31-42.
@@ -371,4 +376,6 @@ requirements-dev.txt  runtime + test and lint dependencies
 
 ## Licence
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE), for the code and documentation. Not covered: the Middlebury photo
+inside `docs/images/example_prediction.png` and the downloaded model weights (see
+[Data sources and licences](#data-sources-and-licences)).
