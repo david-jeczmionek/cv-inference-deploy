@@ -14,9 +14,9 @@ A FastAPI and Docker service for a PyTorch segmentation model, with the measurem
   attempts, so the service runs them one at a time there; TorchScript gave no speedup on this CPU
   (eager over TorchScript 0.96); on the CPU, 4 concurrent calls raise throughput from 1.14 to
   1.93 calls/s while each call takes 2.2 times as long.
-- **Checked** by 93 tests (CPU only, no downloads) and a CI job that builds the CPU image and
-  smoke-tests `/healthz` and `/predict` with random weights on a non-default `$PORT`
-  (`scripts/smoke_test.sh`; verified by CI once pushed).
+- **Checked** by 94 tests (CPU only, no downloads). A CI job is also defined that builds the CPU
+  image and smoke-tests `/healthz` and `/predict` with random weights on a non-default `$PORT`
+  (`scripts/smoke_test.sh`); it has not run yet.
 
 ![Latency per image side and throughput per concurrency, CPU eager, CPU TorchScript and MPS](docs/images/latency.png)
 
@@ -88,14 +88,14 @@ licence (see [Data sources and licences](#data-sources-and-licences)).*
 make test        # CPU only, no downloads
 ```
 
-93 tests. The predict tests inject a dummy model; the checkpoint, TorchScript and random-weights
+94 tests. The predict tests inject a dummy model; the checkpoint, TorchScript and random-weights
 tests build small torchvision models with random weights. Preprocessing is checked against
 hand-computed values and against torchvision's own `transforms()`; the auth, upload-limit,
 probe, concurrency and Docker-command behaviour each have their own tests. `make test` sets
 `REQUIRE_MODEL_STACK=1`, so a broken torch install fails the run instead of skipping the model
 tests.
 
-[results/pytest.txt](results/pytest.txt) is a full run of all 93 tests in a fresh Python 3.11
+[results/pytest.txt](results/pytest.txt) is a full run of all 94 tests in a fresh Python 3.11
 venv with the exact pins of `requirements-dev.txt` (torch 2.15.0). `make test-log` reruns the
 suite and rewrites it, with the clone's path shortened to the repository name.
 
