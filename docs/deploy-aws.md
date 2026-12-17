@@ -80,9 +80,10 @@ Logs (`awslogs`) and resolve `secrets`: attach the managed
 on the API-key secret.
 
 Sizing (estimate): 1 vCPU / 4 GB is sized for one 1024 px request at a time
-(`MAX_CONCURRENT_INFERENCES` defaults to 1). Overlapping requests each need
-their own activation memory, so run more tasks rather than raising it unless
-you have measured the memory. A larger tier, such as 2 vCPU with 4 GB, should
+(`MAX_CONCURRENT_INFERENCES` defaults to 1). Each slot holds one decoded
+upload (about 200 MB at the default `MAX_IMAGE_PIXELS`; see
+[design.md](design.md)) and its own activation memory, so run more tasks
+rather than raising it unless you have measured the memory. A larger tier, such as 2 vCPU with 4 GB, should
 lower latency because torch parallelises convolutions across cores.
 
 ## Service + load balancer

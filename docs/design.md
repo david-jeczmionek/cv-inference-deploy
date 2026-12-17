@@ -40,8 +40,11 @@ What each part of the service does and why, the request path, and the limitation
   `MAX_UPLOAD_BYTES` (50 MB) gets 413 and one without `Content-Length`
   (chunked) gets 411, from a middleware, before the multipart body is read.
   Images with more than `MAX_IMAGE_PIXELS` pixels are rejected with 413 from
-  the image header, before decoding; `MAX_IMAGE_SIDE` then bounds the size
-  used for inference.
+  the image header, before decoding. The pixels are decoded only once the
+  request holds an inference slot, and freed before the slot is released, so
+  at most `MAX_CONCURRENT_INFERENCES` decoded uploads exist at a time
+  (`tests/test_api.py` posts eight large images at once with two slots).
+  `MAX_IMAGE_SIDE` then bounds the size used for inference.
 - **CORS allowlist from env**: `ALLOWED_ORIGINS` comma-separated; defaults to
   localhost dev ports, not `*`.
 - **CPU + GPU images**: `Dockerfile` (python-slim, CPU torch wheels,
@@ -124,10 +127,16 @@ to exactly 1.
   under `MAX_UPLOAD_BYTES` are still received and parsed (spooled to a
   temporary file) before the API-key check, so unauthenticated requests up
   to that size are spooled too; cap the request size at the proxy as well.
-- Concurrent requests each run a full forward pass and hold their own
-  activation memory. `MAX_CONCURRENT_INFERENCES` (default 1) bounds this per
-  process; there is no queue beyond waiting for a slot. Latency and peak
-  memory per setting are in [performance.md](performance.md).
+- Each inference slot holds one decoded upload and the activations of one
+  forward pass. Pillow stores a decoded RGB image at 4 bytes per pixel, so an
+  upload at the default `MAX_IMAGE_PIXELS` (50 million) takes about 200 MB
+  before it is scaled down to `MAX_IMAGE_SIDE`, twice that for a moment if it
+  carries an EXIF rotation. `MAX_CONCURRENT_INFERENCES` (default 1) bounds
+  both per process; requests waiting for a slot hold only their upload,
+  spooled to a temporary file, and there is no queue beyond that wait.
+  Latency and peak memory per setting are in [performance.md](performance.md),
+  measured on a 1600 x 1200 input; a larger upload adds its decoded size per
+  slot.
 - With the default weights every new instance downloads about 160 MB from
   download.pytorch.org on its first request and needs outbound internet.
   Mount weights and set `WEIGHTS_PATH` to avoid this.

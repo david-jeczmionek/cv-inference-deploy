@@ -60,9 +60,10 @@ on first use. Bottom: the two probes and what each reports. Each point below is 
 - **Upload bounds**: bodies over `MAX_UPLOAD_BYTES` (50 MB) get 413 and bodies without
   `Content-Length` get 411 before the multipart parser runs; images over `MAX_IMAGE_PIXELS` get
   413 from the header, before decoding.
-- **Bounded inference**: at most `MAX_CONCURRENT_INFERENCES` forward passes at a time (one at a
-  time on MPS), a 503 with `Retry-After` when the queue wait runs out, and `MAX_IMAGE_SIDE` to
-  cap the inference size.
+- **Bounded inference**: at most `MAX_CONCURRENT_INFERENCES` uploads are decoded and run at a
+  time (one forward pass at a time on MPS); a request waiting for a slot holds only its spooled
+  upload and the image header. A 503 with `Retry-After` when the wait runs out, and
+  `MAX_IMAGE_SIDE` to cap the inference size.
 - **Rate limits and CORS**: per-IP limits on `/predict` and `/model/info` (slowapi), and an
   `ALLOWED_ORIGINS` allowlist that defaults to localhost ports, not `*`.
 - **Your model**: `MODEL_NAME` picks any torchvision segmentation factory and `WEIGHTS_PATH`

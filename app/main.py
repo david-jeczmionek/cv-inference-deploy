@@ -276,6 +276,28 @@ def get_model_info(request: Request):
 # ============================================================
 
 
+def _decode(image: Image.Image) -> None:
+    """Decode the pixels of an opened upload and apply its EXIF rotation, in place (400 if the
+    decoder fails)."""
+    try:
+        image.load()
+        # Phone cameras store sensor-order pixels plus an EXIF rotation tag;
+        # segment the photo as viewers display it.
+        ImageOps.exif_transpose(image, in_place=True)
+    except Exception:  # broad on purpose: any decoder failure is a 400
+        logger.warning("Could not decode uploaded image", exc_info=True)
+        raise HTTPException(400, "Could not read uploaded image") from None
+
+
+def _segment(image: Image.Image, include_mask: bool) -> dict:
+    """model.run() for a request that holds an inference slot (500 if it fails)."""
+    try:
+        return model_module.run(image, include_mask=include_mask)
+    except Exception:  # broad on purpose: hide the text, log the traceback
+        logger.exception("Inference failed")
+        raise HTTPException(500, "Inference failed; see the server logs") from None
+
+
 @app.post(
     "/predict",
     response_model=PredictResponse,
@@ -330,29 +352,26 @@ def predict(
         raise HTTPException(415, "Only 8-bit images are supported")
 
     try:
-        image.load()
-        # Phone cameras store sensor-order pixels plus an EXIF rotation tag;
-        # segment the photo as viewers display it.
-        ImageOps.exif_transpose(image, in_place=True)
-    except Exception:  # broad on purpose: any decoder failure is a 400
-        logger.warning("Could not decode uploaded image", exc_info=True)
-        raise HTTPException(400, "Could not read uploaded image") from None
-
-    try:
         model_module.get_model()  # the first call loads the model; keep it out of inference_ms
     except Exception:  # broad on purpose: logged, and the next request retries
         logger.exception("Model failed to load")
         raise HTTPException(503, "Model failed to load; see the server logs") from None
 
+    # Decode only once an inference slot is free. A decoded upload takes 3 to 4 bytes per pixel
+    # (150 to 200 MB at the default MAX_IMAGE_PIXELS), so at most MAX_CONCURRENT_INFERENCES of
+    # them exist at a time; a request waiting for a slot holds its upload (spooled to a temporary
+    # file) and the parsed header only.
     try:
-        result = model_module.predict(image, include_mask=include_mask)
+        with model_module.inference_slot():
+            try:
+                _decode(image)
+                result = _segment(image, include_mask)
+            finally:
+                image.close()  # frees the pixels before the slot goes to the next request
     except model_module.InferenceBusy:
         raise HTTPException(
             503, "All inference slots are busy; retry shortly", headers={"Retry-After": "5"}
         ) from None
-    except Exception:  # broad on purpose: hide the text, log the traceback
-        logger.exception("Inference failed")
-        raise HTTPException(500, "Inference failed; see the server logs") from None
 
     return PredictResponse(
         model_name=model_module.model_info()["model_name"],

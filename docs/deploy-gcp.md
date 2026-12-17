@@ -74,9 +74,10 @@ Sizing guidance:
 - `--concurrency`: use 1 unless you have sized memory for more. Requests run
   in parallel threads, each with its own activation memory, so concurrency
   multiplies memory use and slows every request. The app also caps
-  simultaneous forward passes with `MAX_CONCURRENT_INFERENCES` (default 1)
-  and answers 503 with `Retry-After` when the wait exceeds
-  `INFERENCE_QUEUE_TIMEOUT_S`.
+  simultaneous decodes and forward passes with `MAX_CONCURRENT_INFERENCES`
+  (default 1), so each slot holds one decoded upload (about 200 MB at the
+  default `MAX_IMAGE_PIXELS`; see [design.md](design.md)), and answers 503 with
+  `Retry-After` when the wait exceeds `INFERENCE_QUEUE_TIMEOUT_S`.
 
 ## Rate limits
 

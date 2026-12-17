@@ -43,7 +43,7 @@ and a malformed value stops startup with an error.
 | `NUM_CLASSES`         | `21`                   | Output classes of the custom checkpoint              |
 | `CLASS_NAMES`         | VOC names for 21       | Comma-separated labels reported by the API           |
 | `WARM_START`          | *(empty = lazy)*       | `true` to start loading the model at startup         |
-| `MAX_CONCURRENT_INFERENCES` | `1`              | Simultaneous forward passes per process (on Apple MPS they still run one at a time) |
+| `MAX_CONCURRENT_INFERENCES` | `1`              | Uploads decoded and run at the same time per process (on Apple MPS the forward passes still run one at a time); each holds its decoded image, up to 4 bytes per pixel |
 | `INFERENCE_QUEUE_TIMEOUT_S` | `30`             | Seconds a request waits for a slot before a 503      |
 | `TORCH_NUM_THREADS`   | *(torch default)*      | Cap on torch CPU threads                             |
 | `TORCHSCRIPT`         | *(empty = false)*      | `true` serves the model scripted and frozen with `torch.jit` on the CPU (eager elsewhere); no speedup on an Apple M3 Pro ([performance.md](performance.md)) |

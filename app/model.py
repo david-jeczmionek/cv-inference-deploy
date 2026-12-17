@@ -398,7 +398,8 @@ def not_ready_reason() -> str:
 
 def _preprocess(image: Image.Image) -> tuple[torch.Tensor, tuple[int, int]]:
     """RGB-convert, bound size, normalise to an NCHW float tensor."""
-    image = image.convert("RGB")
+    if image.mode != "RGB":  # convert() copies even an RGB image: a second full-size copy
+        image = image.convert("RGB")
     w, h = image.size
     if max(w, h) > MAX_SIDE:
         scale = MAX_SIDE / max(w, h)
@@ -436,21 +437,38 @@ def _mask_to_png_base64(class_map: np.ndarray) -> str:
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def predict(image: Image.Image, include_mask: bool = False) -> dict:
-    """Run segmentation on a PIL image, at most MAX_CONCURRENT_INFERENCES at a time.
+@contextlib.contextmanager
+def inference_slot():
+    """Hold one of the MAX_CONCURRENT_INFERENCES slots for the block.
 
-    Raises InferenceBusy when no slot frees up within INFERENCE_QUEUE_TIMEOUT_S. The result's
-    inference_ms starts once a slot is taken, so the wait for a free slot is not counted.
+    Raises InferenceBusy when no slot frees up within INFERENCE_QUEUE_TIMEOUT_S. /predict decodes
+    the upload inside the slot as well, so decoded images are bounded by the slots too.
     """
     if not _inference_slots.acquire(timeout=INFERENCE_QUEUE_TIMEOUT_S):
         raise InferenceBusy("all inference slots are busy")
     try:
-        start = time.perf_counter()
-        result = _predict(image, include_mask)
-        result["inference_ms"] = (time.perf_counter() - start) * 1000.0
-        return result
+        yield
     finally:
         _inference_slots.release()
+
+
+def run(image: Image.Image, include_mask: bool = False) -> dict:
+    """Run segmentation on a PIL image, for a caller that holds an inference_slot().
+
+    The result's inference_ms covers preprocessing, the forward pass and the mask, not the wait
+    for a slot or the decoding of the upload.
+    """
+    start = time.perf_counter()
+    result = _predict(image, include_mask)
+    result["inference_ms"] = (time.perf_counter() - start) * 1000.0
+    return result
+
+
+def predict(image: Image.Image, include_mask: bool = False) -> dict:
+    """Run segmentation on a PIL image, at most MAX_CONCURRENT_INFERENCES at a time (run() inside
+    an inference_slot()). Raises InferenceBusy when no slot frees up in time."""
+    with inference_slot():
+        return run(image, include_mask)
 
 
 @torch.inference_mode()

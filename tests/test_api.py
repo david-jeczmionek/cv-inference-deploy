@@ -385,7 +385,7 @@ def test_predict_500_hides_exception_text(monkeypatch, dummy_model):
     def broken_predict(*args, **kwargs):
         raise RuntimeError("secret /srv/path/weights.pth")
 
-    monkeypatch.setattr(dummy_model, "predict", broken_predict)
+    monkeypatch.setattr(dummy_model, "run", broken_predict)
     resp = client.post("/predict", files=_png_upload())
     assert resp.status_code == 500
     assert "/srv/path" not in resp.json()["detail"]
@@ -986,6 +986,49 @@ def test_busy_inference_slots_return_503_with_retry_after(monkeypatch, dummy_mod
     resp = client.post("/predict", files=_png_upload())
     assert resp.status_code == 503
     assert resp.headers["retry-after"]
+
+
+def test_concurrent_large_uploads_hold_at_most_one_decoded_image_per_slot(monkeypatch, dummy_model):
+    """Eight 2000x2000 uploads at once with two slots: requests wait for a slot with the image
+    header only, so no more than two uploads are ever decoded at the same time."""
+    import threading
+    import time
+
+    from PIL import ImageFile
+
+    monkeypatch.setattr(dummy_model, "_inference_slots", threading.BoundedSemaphore(2))
+    lock, decoded, most = threading.Lock(), set(), [0]
+    load, close = ImageFile.ImageFile.load, ImageFile.ImageFile.close
+
+    def counting_load(self):
+        if self.size == (2000, 2000) and id(self) not in decoded:
+            with lock:
+                decoded.add(id(self))
+                most[0] = max(most[0], len(decoded))
+            time.sleep(0.05)  # keep the decoded image alive long enough to overlap
+        return load(self)
+
+    def counting_close(self):
+        with lock:
+            decoded.discard(id(self))
+        return close(self)
+
+    monkeypatch.setattr(ImageFile.ImageFile, "load", counting_load)  # PNG uploads decode here
+    monkeypatch.setattr(ImageFile.ImageFile, "close", counting_close)
+    upload = _png_upload(2000, 2000)
+    codes = []
+
+    def post():
+        codes.append(client.post("/predict", files=upload).status_code)
+
+    threads = [threading.Thread(target=post) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert codes == [200] * 8
+    assert most[0] == 2  # two at a time: bounded by the slots, and the slots are used
+    assert not decoded  # every decoded upload was freed
 
 
 def test_openapi_lists_every_error_status_the_routes_return():
