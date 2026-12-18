@@ -16,7 +16,7 @@ A FastAPI and Docker service for a PyTorch segmentation model, with the measurem
   1.93 calls/s while each call takes 2.2 times as long.
 - **Checked** by 94 tests (CPU only, no downloads). A CI job is also defined that builds the CPU
   image and smoke-tests `/healthz` and `/predict` with random weights on a non-default `$PORT`
-  (`scripts/smoke_test.sh`); it has not run yet.
+  (`scripts/smoke_test.sh`); it passes on GitHub Actions.
 
 ![Latency per image side and throughput per concurrency, CPU eager, CPU TorchScript and MPS](docs/images/latency.png)
 
