@@ -8,6 +8,7 @@ unless REQUIRE_MODEL_STACK=1 (set by `make test` and CI), which makes a
 broken torch install fail instead.
 """
 
+import asyncio
 import io
 import json
 import os
@@ -1048,6 +1049,77 @@ def test_cors_allows_only_get_and_post():
 
 
 # ============================================================
+# Calling the app as an ASGI server would
+# ============================================================
+
+
+def _multipart(payload: bytes) -> tuple[bytes, str]:
+    """A one-file multipart/form-data body and its Content-Type."""
+    body = (
+        b'--x\r\nContent-Disposition: form-data; name="file"; filename="t.png"\r\n'
+        b"Content-Type: image/png\r\n\r\n" + payload + b"\r\n--x--\r\n"
+    )
+    return body, "multipart/form-data; boundary=x"
+
+
+def _asgi_request(
+    body: bytes,
+    headers=(),
+    path="/predict",
+    root_path="",
+    client="203.0.113.7",
+    method="POST",
+    content_length=True,
+):
+    """Call the app as uvicorn would, handing it the body in 64 KiB chunks. As with
+    `uvicorn --root-path`, scope["path"] starts with root_path. Header values may be str or
+    raw bytes.
+
+    Returns (status, response headers, response body, body chunks the app received).
+    """
+    chunks = [body[i : i + 65536] for i in range(0, len(body), 65536)]
+    received = 0
+    messages = []
+
+    async def receive():
+        nonlocal received
+        if received < len(chunks):
+            received += 1
+            return {
+                "type": "http.request",
+                "body": chunks[received - 1],
+                "more_body": received < len(chunks),
+            }
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        messages.append(message)
+
+    raw_headers = [(b"content-length", str(len(body)).encode())] if content_length else []
+    raw_headers += [
+        (k.lower().encode(), v if isinstance(v, bytes) else v.encode()) for k, v in headers
+    ]
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": root_path + path,
+        "raw_path": (root_path + path).encode(),
+        "root_path": root_path,
+        "query_string": b"",
+        "headers": raw_headers,
+        "client": (client, 50000),
+        "server": ("testserver", 80),
+    }
+    asyncio.run(app(scope, receive, send))
+    start = next(m for m in messages if m["type"] == "http.response.start")
+    body_out = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+    return start["status"], dict(start["headers"]), body_out, received
+
+
+# ============================================================
 # Upload size, checked before the body is read
 # ============================================================
 
@@ -1086,26 +1158,22 @@ def test_upload_limit_answers_carry_cors_headers(monkeypatch, dummy_model):
     assert resp.status_code == 413 and resp.headers["access-control-allow-origin"] == origin
 
 
-# uvicorn --root-path /api puts "/api/predict" in scope["path"] and "/api" in scope["root_path"];
-# TestClient(root_path=...) builds the same scope, and the router still matches /predict.
+# uvicorn --root-path /api puts "/api/predict" in scope["path"] and "/api" in scope["root_path"],
+# and the router still matches /predict; _asgi_request builds that scope.
 @pytest.mark.parametrize("root_path", ["/api", "/a/b"])
 def test_upload_limits_apply_behind_a_root_path(monkeypatch, dummy_model, root_path):
-    prefixed = TestClient(app, root_path=root_path)
-    assert prefixed.post(f"{root_path}/predict", files=_png_upload()).status_code == 200
+    body, content_type = _multipart(_make_test_image())
+    headers = [("Content-Type", content_type)]
+    assert _asgi_request(body, headers, root_path=root_path)[0] == 200  # the route matches
 
     monkeypatch.setattr(app_main, "MAX_UPLOAD_BYTES", 1000)
-    resp = prefixed.post(f"{root_path}/predict", files={"file": ("t.png", b"x" * 2000)})
-    assert resp.status_code == 413 and "MAX_UPLOAD_BYTES=1000" in resp.json()["detail"]
+    large, _ = _multipart(b"x" * 2000)
+    status, _, out, received = _asgi_request(large, headers, root_path=root_path)
+    assert status == 413 and "MAX_UPLOAD_BYTES=1000" in json.loads(out)["detail"]
+    assert received == 0
 
-    def chunks():
-        yield b"--x\r\n"
-
-    resp = prefixed.post(
-        f"{root_path}/predict",
-        content=chunks(),
-        headers={"Content-Type": "multipart/form-data; boundary=x"},
-    )
-    assert resp.status_code == 411
+    status, _, _, received = _asgi_request(body, headers, root_path=root_path, content_length=False)
+    assert status == 411 and received == 0
 
 
 @pytest.mark.parametrize(
@@ -1126,67 +1194,6 @@ def test_route_path_strips_the_root_path_like_the_router(path, root_path, expect
 # ============================================================
 # Auth and rate limit, checked before the body is read
 # ============================================================
-
-
-def _multipart(payload: bytes) -> tuple[bytes, str]:
-    """A one-file multipart/form-data body and its Content-Type."""
-    body = (
-        b'--x\r\nContent-Disposition: form-data; name="file"; filename="t.png"\r\n'
-        b"Content-Type: image/png\r\n\r\n" + payload + b"\r\n--x--\r\n"
-    )
-    return body, "multipart/form-data; boundary=x"
-
-
-def _asgi_request(
-    body: bytes, headers=(), path="/predict", root_path="", client="203.0.113.7", method="POST"
-):
-    """Call the app as an ASGI server would, handing it the body in 64 KiB chunks. Header
-    values may be str or raw bytes.
-
-    Returns (status, response headers, response body, body chunks the app received).
-    """
-    import asyncio
-
-    chunks = [body[i : i + 65536] for i in range(0, len(body), 65536)]
-    received = 0
-    messages = []
-
-    async def receive():
-        nonlocal received
-        if received < len(chunks):
-            received += 1
-            return {
-                "type": "http.request",
-                "body": chunks[received - 1],
-                "more_body": received < len(chunks),
-            }
-        return {"type": "http.disconnect"}
-
-    async def send(message):
-        messages.append(message)
-
-    raw_headers = [(b"content-length", str(len(body)).encode())]
-    raw_headers += [
-        (k.lower().encode(), v if isinstance(v, bytes) else v.encode()) for k, v in headers
-    ]
-    scope = {
-        "type": "http",
-        "asgi": {"version": "3.0"},
-        "http_version": "1.1",
-        "method": method,
-        "scheme": "http",
-        "path": root_path + path,
-        "raw_path": (root_path + path).encode(),
-        "root_path": root_path,
-        "query_string": b"",
-        "headers": raw_headers,
-        "client": (client, 50000),
-        "server": ("testserver", 80),
-    }
-    asyncio.run(app(scope, receive, send))
-    start = next(m for m in messages if m["type"] == "http.response.start")
-    body_out = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
-    return start["status"], dict(start["headers"]), body_out, received
 
 
 @pytest.mark.parametrize("root_path", ["", "/api"])
@@ -1262,8 +1269,6 @@ def test_model_info_is_rate_limited_by_the_middleware(monkeypatch):
 
 def test_the_route_dependency_repeats_the_key_check(monkeypatch):
     """Defence in depth: the routes refuse a bad key even if the middleware is not in front."""
-    import asyncio
-
     from fastapi import HTTPException
 
     monkeypatch.setenv("API_KEY", "test-secret")
@@ -1397,9 +1402,10 @@ def test_metrics_histogram_buckets_are_cumulative():
 
 
 def test_metrics_follow_routes_behind_a_root_path(fresh_metrics):
-    prefixed = TestClient(app, root_path="/api")
-    assert prefixed.get("/api/healthz").status_code == 200
-    samples = _metric_samples(prefixed.get("/api/metrics").text)
+    assert _asgi_request(b"", path="/healthz", method="GET", root_path="/api")[0] == 200
+    status, _, out, _ = _asgi_request(b"", path="/metrics", method="GET", root_path="/api")
+    assert status == 200
+    samples = _metric_samples(out.decode())
     assert samples['http_requests_total{route="/healthz",method="GET",status="200"}'] == 1
 
 
