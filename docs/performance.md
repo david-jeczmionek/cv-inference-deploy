@@ -45,6 +45,9 @@ RSS.
 | 2 | 1.76/s, 1118 ms, 1563 MB | 1.76/s, 1094 ms, 1621 MB | 4.18/s, 498 ms, 756 MB |
 | 4 | 1.93/s, 1973 ms, 2283 MB | 1.89/s, 2052 ms, 2298 MB | 5.80/s, 665 ms, 752 MB |
 
+The MPS column falls from 6.70/s to 4.18/s between 1 and 2 concurrent calls in this run but not
+in the earlier one; see "MPS throughput under concurrency" below.
+
 ## What the numbers say
 
 - **`MAX_IMAGE_SIDE` sets latency and memory.** On the CPU, p50 rises from 176 ms at 256 px to
@@ -72,6 +75,14 @@ RSS.
   CPU eager at 1024 px: 2948 ms there, 2561 ms here; MPS at concurrency 2: 279 ms and 7.14
   calls/s there, 498 ms and 4.18 calls/s here. Peak RSS agrees within 7%. Treat differences of
   that size between configurations as noise.
+- **MPS throughput under concurrency is not repeatable, and the drop in this run is unexplained.**
+  With the one-at-a-time lock, MPS at 512 px serves 6.70 calls/s at concurrency 1, 4.18/s at 2
+  and 5.80/s at 4 in `latency.json`; in `latency_run1.json` the same settings give 6.67, 7.14 and
+  7.07 calls/s. The 1-minute load averages recorded around this run were lower than around the
+  earlier one (7.94 and 6.47 against 9.14 and 10.99), and the load during each configuration was
+  not recorded, so the files do not explain it. Treat it as unexplained run-to-run variation:
+  the earlier run has no such drop, so it is not a reliable effect of concurrency. Measure MPS
+  under concurrency on your machine before relying on either figure.
 - **Concurrent forward passes on MPS crash the process.** With the service's one-at-a-time lock
   removed (`mps_without_lock`, 3 attempts per setting), 2 and 4 concurrent calls never finished:
   in this run 2 of 3 attempts at concurrency 2 hung past 180 s and the other crashed with SIGSEGV;
