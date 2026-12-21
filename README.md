@@ -2,29 +2,34 @@
 
 [![CI](https://github.com/david-jeczmionek/cv-inference-deploy/actions/workflows/ci.yml/badge.svg)](https://github.com/david-jeczmionek/cv-inference-deploy/actions/workflows/ci.yml)
 
-A FastAPI and Docker service for a PyTorch segmentation model, with the measurements to size it.
+A FastAPI service in Docker that serves a torchvision segmentation model (`deeplabv3_resnet50` by
+default, any other torchvision segmentation model, or your own checkpoint): `POST /predict` an
+image, get the share of pixels per class and, if asked, the class mask as a PNG.
 
-- **Serves** torchvision's `deeplabv3_resnet50` (or any torchvision segmentation model, or your
-  own checkpoint) behind API-key auth that fails closed, an upload-size limit and per-IP rate
-  limits, all three checked from the headers before the body is read, a CORS allowlist and
-  separate liveness and readiness probes.
-- **Measured** on an Apple M3 Pro (torch 2.14.1): the median call at the default 1024 px side
-  takes 2561 ms on the CPU and 734 ms on MPS, with a 2432 MB peak RSS on the CPU; at 512 px,
-  880 ms and 151 ms ([docs/performance.md](docs/performance.md), [results/latency.json](results/latency.json)).
-- **Found by measuring**: concurrent forward passes on MPS crashed or hung the process in all 12
-  attempts, so the service runs them one at a time there; TorchScript gave no speedup on this CPU
-  (eager over TorchScript 0.96); on the CPU, 4 concurrent calls raise throughput from 1.14 to
-  1.93 calls/s while each call takes 2.2 times as long.
-- **Checked** by 94 tests (CPU only, no downloads). A CI job is also defined that builds the CPU
-  image and smoke-tests `/healthz` and `/predict` with random weights on a non-default `$PORT`
-  (`scripts/smoke_test.sh`); it passes on GitHub Actions.
+Measured on an Apple M3 Pro (torch 2.14.1): p50 per call of `app.model.predict` on a 1600 x 1200
+input, without HTTP ([docs/performance.md](docs/performance.md),
+[results/latency.json](results/latency.json)):
+
+| `MAX_IMAGE_SIDE` | CPU | MPS |
+| --- | --- | --- |
+| 512 px | 880 ms | 151 ms |
+| 1024 px (default) | 2561 ms | 734 ms |
+
+- Peak RSS on the CPU at 1024 px: 2432 MB.
+- On the CPU, 4 concurrent calls raise throughput from 1.14 to 1.93 calls/s while each call takes
+  2.2 times as long.
+- Concurrent forward passes on MPS crashed or hung the process in all 12 attempts, so the service
+  runs them one at a time there.
+- TorchScript gave no speedup on this CPU (eager over TorchScript 0.96).
 
 ![Latency per image side and throughput per concurrency, CPU eager, CPU TorchScript and MPS](docs/images/latency.png)
 
-*`app.model.predict` on a 1600 x 1200 input with random weights, one fresh process per setting.
-Bars: p50 per call, whiskers: p95. The MPS line runs one forward pass at a time; the note at the
-bottom is what happened without that lock. Setup, tables and a second run:
-[docs/performance.md](docs/performance.md).*
+*Bars: p50 per call, whiskers: p95; random weights, one fresh process per setting. Setup, tables
+and a second run: [docs/performance.md](docs/performance.md).*
+
+Around the model: API-key auth that fails closed, an upload-size limit and per-IP rate limits, all
+three checked from the headers before the body is read; a CORS allowlist; separate liveness and
+readiness probes; request IDs, one JSON log line per request and Prometheus `/metrics`.
 
 ## What it does
 
@@ -84,11 +89,10 @@ headers before the body is read, and the model loads on first use. Bottom: the t
 
 ![The API's answer for one photo: input, returned class mask and the mask over the input](docs/images/example_prediction.png)
 
-*One `POST /predict?include_mask=true` on an Apple M3 Pro with the pretrained weights: the
-motorbike gets 31.7% of the 741 x 497 pixels, everything else is background. Made with
-`python examples/example_prediction.py <image>` against a running API. Photo: Middlebury 2014
-stereo dataset, "Motorcycle" left view (Scharstein et al. 2014), not covered by this repo's MIT
-licence (see [Data sources and licences](#data-sources-and-licences)).*
+*One `POST /predict?include_mask=true` with the pretrained weights, made with
+`examples/example_prediction.py`: the motorbike gets 31.7% of the 741 x 497 pixels, the rest is
+background. Photo: Middlebury 2014, "Motorcycle" (Scharstein et al. 2014), not covered by this
+repo's MIT licence; see [Data sources and licences](#data-sources-and-licences).*
 
 ## Tests
 
@@ -96,16 +100,22 @@ licence (see [Data sources and licences](#data-sources-and-licences)).*
 make test        # CPU only, no downloads
 ```
 
-94 tests. The predict tests inject a dummy model; the checkpoint, TorchScript and random-weights
+126 tests. The predict tests inject a dummy model; the checkpoint, TorchScript and random-weights
 tests build small torchvision models with random weights. Preprocessing is checked against
-hand-computed values and against torchvision's own `transforms()`; the auth, upload-limit,
-probe, concurrency and Docker-command behaviour each have their own tests. `make test` sets
-`REQUIRE_MODEL_STACK=1`, so a broken torch install fails the run instead of skipping the model
-tests.
+hand-computed values and against torchvision's own `transforms()`. The checks made before the
+body is read are tested by calling the app as an ASGI server would and counting the body chunks
+it receives; auth, upload limits, rate limits, probes, request IDs, `/metrics`, concurrency and
+the Docker command each have their own tests. `make test` sets `REQUIRE_MODEL_STACK=1`, so a
+broken torch install fails the run instead of skipping the model tests.
 
-[results/pytest.txt](results/pytest.txt) is a full run of all 94 tests in a fresh Python 3.11
-venv with the exact pins of `requirements-dev.txt` (torch 2.15.0). `make test-log` reruns the
-suite and rewrites it, with the clone's path shortened to the repository name.
+CI has two jobs: lint and the tests on Python 3.11 with the exact pins, and a build of the CPU
+image that smoke-tests `/healthz` and `/predict` with random weights on a non-default `$PORT`
+(`scripts/smoke_test.sh`).
+
+[results/pytest.txt](results/pytest.txt) is a full run of the suite as it stood at 94 tests, in a
+fresh Python 3.11 venv with the exact pins of `requirements-dev.txt` (torch 2.15.0); the tests
+added since are not in it. `make test-log` reruns the suite and rewrites it, with the clone's
+path shortened to the repository name.
 
 ## Quick start
 
@@ -148,6 +158,9 @@ curl http://localhost:8080/healthz
 
 # Readiness (503 until first predict, or set WARM_START=true)
 curl http://localhost:8080/readyz
+
+# Prometheus metrics (no key needed, like the probes)
+curl http://localhost:8080/metrics
 
 # Predict: the first call triggers the model load, so it takes a while
 curl -X POST "http://localhost:8080/predict" \
@@ -232,18 +245,14 @@ Makefile                help, install, test, test-log, lint, format, benchmark, 
 
 Details for each in [docs/design.md](docs/design.md#limitations-in-detail).
 
-- Accuracy is not measured. The service scales the longest side down to `MAX_IMAGE_SIDE`, while
-  torchvision evaluates these weights at a 520 px shorter side, so its published figures need
-  not hold here.
-- The performance figures come from one machine and the torch installed there (2.14.1, not the
-  pinned 2.15.0), outside Docker; run `make benchmark` on your target.
+- Accuracy is not measured, and the preprocessing differs from torchvision's evaluation.
+- The performance figures come from one machine, outside Docker, with torch 2.14.1 rather than
+  the pinned 2.15.0; run `make benchmark` on your target.
 - The GPU image is not built in CI, and neither base image is pinned by digest.
-- Rate limits are per process and per client IP; behind a proxy set `FORWARDED_ALLOW_IPS`, and
-  enforce hard limits at the load balancer or gateway.
-- With the default weights every new instance downloads about 160 MB on its first request;
-  mount weights and set `WEIGHTS_PATH` to avoid it.
-- `torch.load(..., weights_only=True)` refuses checkpoints that pickle Python objects; re-save
-  the state dict.
+- Rate limits and metrics are per process, and the limits key on the client IP: behind a proxy
+  set `FORWARDED_ALLOW_IPS`, and enforce hard limits at the load balancer or gateway.
+- With the default weights every new instance downloads about 160 MB on its first request.
+- `torch.load(..., weights_only=True)` refuses checkpoints that pickle Python objects.
 
 ## Data sources and licences
 
