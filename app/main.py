@@ -28,24 +28,32 @@ Design notes
   (429). The route dependency repeats the key check.
 - CORS allowlist from ALLOWED_ORIGINS; defaults to localhost dev ports, not
   "*".
+- Observability without extra dependencies: an X-Request-ID on every
+  response, one JSON log line per request, and /metrics in the Prometheus
+  text format, unauthenticated like the probes (counts and timings only).
 """
 
+import bisect
+import json
 import logging
 import math
 import os
+import re
 import secrets
 import time
+import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.security import APIKeyHeader
 from limits import parse_many
 from PIL import Image, ImageOps, UnidentifiedImageError
 from slowapi import Limiter
 from slowapi.util import get_remote_address
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.routing import Match
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app import __version__
 from app.config import env_bool, env_int, env_list, env_str
@@ -274,8 +282,133 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type", "X-API-Key"],
+    allow_headers=["Content-Type", "X-API-Key", "X-Request-ID"],
+    expose_headers=["X-Request-ID"],
 )
+
+
+# ============================================================
+# Observability: request IDs, one log line per request, metrics
+# ============================================================
+
+request_logger = logging.getLogger("cv-inference.requests")
+
+# An incoming X-Request-ID is kept if it looks like an ID; anything else is replaced.
+_REQUEST_ID = re.compile(rb"[A-Za-z0-9._-]{1,128}")
+# Label values are bounded: route templates, these methods (others count as OTHER), statuses.
+_METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+LATENCY_BUCKETS_S = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0)
+
+
+class Metrics:
+    """Request counts by route, method and status, and a latency histogram by route, for this
+    process since it started. Updated by the middleware and read by /metrics, both on the event
+    loop, so no lock is needed."""
+
+    def __init__(self) -> None:
+        self.counts: dict[tuple[str, str, int], int] = {}
+        self.buckets: dict[str, list[int]] = {}  # per route: one count per bucket, then +Inf
+        self.sums: dict[str, float] = {}
+
+    def observe(self, route: str, method: str, status: int, seconds: float) -> None:
+        key = (route, method if method in _METHODS else "OTHER", status)
+        self.counts[key] = self.counts.get(key, 0) + 1
+        buckets = self.buckets.setdefault(route, [0] * (len(LATENCY_BUCKETS_S) + 1))
+        buckets[bisect.bisect_left(LATENCY_BUCKETS_S, seconds)] += 1  # first bucket with le >= s
+        self.sums[route] = self.sums.get(route, 0.0) + seconds
+
+    def render(self) -> str:
+        """Prometheus text exposition format, version 0.0.4."""
+        lines = [
+            "# HELP http_requests_total Requests answered, by route, method and status.",
+            "# TYPE http_requests_total counter",
+        ]
+        for (route, method, status), count in sorted(self.counts.items()):
+            labels = f'route="{route}",method="{method}",status="{status}"'
+            lines.append(f"http_requests_total{{{labels}}} {count}")
+        lines += [
+            "# HELP http_request_duration_seconds Time to answer a request, by route.",
+            "# TYPE http_request_duration_seconds histogram",
+        ]
+        name = "http_request_duration_seconds"
+        for route, buckets in sorted(self.buckets.items()):
+            cumulative = 0
+            for le, count in zip([*map(str, LATENCY_BUCKETS_S), "+Inf"], buckets, strict=True):
+                cumulative += count
+                lines.append(f'{name}_bucket{{route="{route}",le="{le}"}} {cumulative}')
+            lines.append(f'{name}_sum{{route="{route}"}} {self.sums[route]}')
+            lines.append(f'{name}_count{{route="{route}"}} {cumulative}')
+        return "\n".join(lines) + "\n"
+
+
+metrics = Metrics()
+
+
+def _route_label(scope: Scope) -> str:
+    """The path template of the route a request matches (whatever its method), or "unmatched",
+    so that unknown paths do not each get their own label."""
+    for route in app.routes:
+        if route.matches(scope)[0] != Match.NONE:
+            return getattr(route, "path", "unmatched")
+    return "unmatched"
+
+
+class RequestObservability:
+    """The outermost of the app's middleware. Gives every request an ID (a sane incoming
+    X-Request-ID, else a new one) and returns it in the X-Request-ID response header; when the
+    response is done, logs one JSON line (request ID, method, route, status, duration) and
+    records the request in `metrics`. Requests refused by RequestGate are included."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        start = time.perf_counter()
+        incoming = _header(scope, b"x-request-id")
+        if incoming is not None and _REQUEST_ID.fullmatch(incoming):
+            request_id = incoming.decode("ascii")
+        else:
+            request_id = uuid.uuid4().hex
+        route = _route_label(scope)
+        status = 0  # until the response starts
+
+        async def send_with_id(message: Message) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+                headers = [*message.get("headers", []), (b"x-request-id", request_id.encode())]
+                message = {**message, "headers": headers}
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_id)
+        except Exception:
+            # Answer an unhandled error here, so that its 500 carries the ID too. Starlette's
+            # error middleware outside then sends nothing more and re-raises for the server log
+            # (a handler registered for Exception would no longer get to answer).
+            if not status:
+                error = PlainTextResponse("Internal Server Error", status_code=500)
+                await error(scope, receive, send_with_id)
+            raise
+        finally:
+            status = status or 500
+            seconds = time.perf_counter() - start
+            metrics.observe(route, scope["method"], status, seconds)
+            line = {
+                "request_id": request_id,
+                "method": scope["method"],
+                "route": route,
+                "status": status,
+                "duration_ms": round(seconds * 1000, 1),
+            }
+            request_logger.info(json.dumps(line))
+
+
+# Added last, so it is the outermost: it sees the answers of CORS and RequestGate too.
+app.add_middleware(RequestObservability)
 
 
 # ============================================================
@@ -316,6 +449,13 @@ async def readyz():
         status_code=503,
         content=ReadyResponse(ready=False, model_loaded=False, detail=detail).model_dump(),
     )
+
+
+@app.get("/metrics", response_class=PlainTextResponse, tags=["probes"])
+async def get_metrics() -> PlainTextResponse:
+    """Prometheus metrics of this process: requests by route, method and status, and a latency
+    histogram by route. Unauthenticated, like the probes: it holds only counts and timings."""
+    return PlainTextResponse(metrics.render(), media_type="text/plain; version=0.0.4")
 
 
 # ============================================================

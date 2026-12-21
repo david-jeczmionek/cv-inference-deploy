@@ -46,12 +46,13 @@ bottom is what happened without that lock. Setup, tables and a second run:
     |                    |                                             |
   platform -GET /healthz->  liveness  (always 200 while process is up) |
   probes   -GET /readyz-->  readiness (503 until model is loaded)      |
+  scraper  -GET /metrics->  Prometheus counts, latency histogram       |
                         +----------------------------------------------+
 ```
 
 Top: the `/predict` path; the key, the upload size and the rate limit are checked from the
-headers before the body is read, and the model loads on first use. Bottom: the two probes and what each reports. Each point below is explained in
-[docs/design.md](docs/design.md).
+headers before the body is read, and the model loads on first use. Bottom: the two probes and
+`/metrics`. Each point below is explained in [docs/design.md](docs/design.md).
 
 - **Probes**: `/healthz` is 200 while the process is up; `/readyz` is 503 until the model is in
   memory. The model loads on the first request, or in the background at startup with
@@ -76,6 +77,10 @@ headers before the body is read, and the model loads on first use. Bottom: the t
   default) and `Dockerfile.gpu` (PyTorch CUDA runtime base).
 - **Missing torch**: the service still starts and the model routes answer 503; a malformed
   setting stops startup with an error.
+- **Observability**: every response carries an `X-Request-ID` (a sane incoming one is kept),
+  every request logs one JSON line (ID, method, route, status, duration), and `/metrics` serves
+  request counts by route and status and a latency histogram in the Prometheus text format,
+  without a key, like the probes.
 
 ![The API's answer for one photo: input, returned class mask and the mask over the input](docs/images/example_prediction.png)
 
@@ -204,7 +209,8 @@ custom models and the table of all variables with defaults are in
 ## Repository layout
 
 ```text
-app/main.py             FastAPI app: probes, auth, upload limit, rate limits, CORS, /predict
+app/main.py             FastAPI app: probes, auth, upload limit, rate limits, CORS, request IDs,
+                        /metrics, /predict
 app/model.py            lazy model singleton, weight loading, TorchScript, pre/post-processing
 app/config.py           environment-variable parsing
 app/schemas.py          pydantic response models

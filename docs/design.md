@@ -60,7 +60,25 @@ What each part of the service does and why, the request path, and the limitation
   (`tests/test_api.py` posts eight large images at once with two slots).
   `MAX_IMAGE_SIDE` then bounds the size used for inference.
 - **CORS allowlist from env**: `ALLOWED_ORIGINS` comma-separated; defaults to
-  localhost dev ports, not `*`.
+  localhost dev ports, not `*`. Browsers may send `X-Request-ID` and read it
+  from the response.
+- **Request IDs, request log and metrics** (no extra dependency): every
+  response carries `X-Request-ID`. An incoming one of 1 to 128 characters
+  from `A-Z a-z 0-9 . _ -` is kept; anything else is replaced by a random
+  ID. When the response is done, the `cv-inference.requests` logger writes
+  one JSON line with the ID, method, route, status and duration in ms.
+  `/metrics` serves, in the Prometheus text format, `http_requests_total`
+  by route, method and status and the `http_request_duration_seconds`
+  histogram by route (buckets from 10 ms to 60 s). The duration runs from
+  the request reaching the app to the end of the response, so it includes
+  reading the upload and waiting for an inference slot. Route labels are
+  route templates, with `unmatched` for unknown paths and `OTHER` for
+  unusual methods, so the number of series stays bounded. Requests refused
+  before the body is read are logged and counted like the others.
+- **`/metrics` without a key**: like the probes, it is for the platform
+  (here, a Prometheus scraper), and it holds only counts and timings: no
+  client addresses, request IDs or payloads. It does show traffic volume and
+  error rates, so keep it off the public internet (see the limitations).
 - **CPU + GPU images**: `Dockerfile` (python-slim, CPU torch wheels,
   non-root) and `Dockerfile.gpu` (official PyTorch CUDA runtime base).
 - **Checkpoint formats**: `load_weights()` handles PyTorch Lightning `.ckpt`
@@ -155,6 +173,11 @@ to exactly 1.
   Latency and peak memory per setting are in [performance.md](performance.md),
   measured on a 1600 x 1200 input; a larger upload adds its decoded size per
   slot.
+- The metrics are kept in process memory: they restart at zero with the
+  process, and with several uvicorn workers each worker serves its own
+  `/metrics`. On a public endpoint (Cloud Run with unauthenticated
+  invocations, an internet-facing ALB) `/metrics` is public too; block the
+  path at the load balancer or gateway if that matters.
 - With the default weights every new instance downloads about 160 MB from
   download.pytorch.org on its first request and needs outbound internet.
   Mount weights and set `WEIGHTS_PATH` to avoid this.

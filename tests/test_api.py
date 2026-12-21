@@ -11,6 +11,7 @@ broken torch install fail instead.
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -191,6 +192,7 @@ def test_probes_do_not_wait_for_a_worker_thread(monkeypatch):
     monkeypatch.setattr(fastapi.routing, "run_in_threadpool", no_threads)
     assert client.get("/healthz").status_code == 200
     assert client.get("/readyz").status_code in (200, 503)
+    assert client.get("/metrics").status_code == 200
 
 
 # ============================================================
@@ -1135,8 +1137,11 @@ def _multipart(payload: bytes) -> tuple[bytes, str]:
     return body, "multipart/form-data; boundary=x"
 
 
-def _asgi_post(body: bytes, headers=(), path="/predict", root_path="", client="203.0.113.7"):
-    """POST to the app as an ASGI server would, handing it the body in 64 KiB chunks.
+def _asgi_request(
+    body: bytes, headers=(), path="/predict", root_path="", client="203.0.113.7", method="POST"
+):
+    """Call the app as an ASGI server would, handing it the body in 64 KiB chunks. Header
+    values may be str or raw bytes.
 
     Returns (status, response headers, response body, body chunks the app received).
     """
@@ -1161,12 +1166,14 @@ def _asgi_post(body: bytes, headers=(), path="/predict", root_path="", client="2
         messages.append(message)
 
     raw_headers = [(b"content-length", str(len(body)).encode())]
-    raw_headers += [(k.lower().encode(), v.encode()) for k, v in headers]
+    raw_headers += [
+        (k.lower().encode(), v if isinstance(v, bytes) else v.encode()) for k, v in headers
+    ]
     scope = {
         "type": "http",
         "asgi": {"version": "3.0"},
         "http_version": "1.1",
-        "method": "POST",
+        "method": method,
         "scheme": "http",
         "path": root_path + path,
         "raw_path": (root_path + path).encode(),
@@ -1190,20 +1197,20 @@ def test_unauthenticated_upload_is_refused_before_the_body_is_read(
     monkeypatch.setenv("API_KEY", "test-secret")
     body, content_type = _multipart(b"x" * 5_000_000)  # 5 MB, under MAX_UPLOAD_BYTES
     headers = [("Content-Type", content_type)] + ([("X-API-Key", key)] if key else [])
-    status, _, out, received = _asgi_post(body, headers, root_path=root_path)
+    status, _, out, received = _asgi_request(body, headers, root_path=root_path)
     assert status == 401 and json.loads(out)["detail"] == "Invalid or missing API key"
     assert received == 0  # the app answered from the headers
 
     # The same request with the key is read in full (and is not an image).
     headers = [("Content-Type", content_type), ("X-API-Key", "test-secret")]
-    status, _, _, received = _asgi_post(body, headers, root_path=root_path)
+    status, _, _, received = _asgi_request(body, headers, root_path=root_path)
     assert status == 400 and received == -(-len(body) // 65536)
 
 
 def test_unconfigured_auth_refuses_uploads_before_the_body_is_read(monkeypatch, dummy_model):
     monkeypatch.delenv("AUTH_DISABLED")
     body, content_type = _multipart(_make_test_image())
-    status, _, out, received = _asgi_post(body, [("Content-Type", content_type)])
+    status, _, out, received = _asgi_request(body, [("Content-Type", content_type)])
     assert status == 503 and "API_KEY" in json.loads(out)["detail"] and received == 0
 
 
@@ -1212,7 +1219,7 @@ def test_auth_is_checked_before_the_upload_size(monkeypatch, dummy_model):
     monkeypatch.setenv("API_KEY", "test-secret")
     monkeypatch.setattr(app_main, "MAX_UPLOAD_BYTES", 1000)
     body, content_type = _multipart(b"x" * 2000)
-    status, _, _, received = _asgi_post(body, [("Content-Type", content_type)])
+    status, _, _, received = _asgi_request(body, [("Content-Type", content_type)])
     assert status == 401 and received == 0
 
 
@@ -1222,14 +1229,14 @@ def test_rate_limit_is_checked_before_the_body_is_read(dummy_model):
     body, content_type = _multipart(_make_test_image())
     headers = [("Content-Type", content_type)]
     for _ in range(allowed):
-        status, _, _, received = _asgi_post(body, headers)
+        status, _, _, received = _asgi_request(body, headers)
         assert status == 200 and received == 1
-    status, response_headers, out, received = _asgi_post(body, headers)
+    status, response_headers, out, received = _asgi_request(body, headers)
     assert status == 429 and received == 0
     assert json.loads(out)["detail"] == f"Rate limit exceeded: {limit}"  # "10 per 1 minute"
     assert int(response_headers[b"retry-after"]) >= 1
     # The limit is per client IP: another client is still served.
-    assert _asgi_post(body, headers, client="203.0.113.8")[0] == 200
+    assert _asgi_request(body, headers, client="203.0.113.8")[0] == 200
 
 
 def test_requests_refused_before_the_limit_are_not_counted(monkeypatch, dummy_model):
@@ -1237,13 +1244,13 @@ def test_requests_refused_before_the_limit_are_not_counted(monkeypatch, dummy_mo
     monkeypatch.setenv("API_KEY", "test-secret")
     body, content_type = _multipart(_make_test_image())
     for _ in range(5):  # wrong key: 401, not counted
-        assert _asgi_post(body, [("Content-Type", content_type)])[0] == 401
+        assert _asgi_request(body, [("Content-Type", content_type)])[0] == 401
     monkeypatch.setattr(app_main, "MAX_UPLOAD_BYTES", 10)
     headers = [("Content-Type", content_type), ("X-API-Key", "test-secret")]
     for _ in range(5):  # too large: 413, not counted
-        assert _asgi_post(body, headers)[0] == 413
+        assert _asgi_request(body, headers)[0] == 413
     monkeypatch.setattr(app_main, "MAX_UPLOAD_BYTES", 1_000_000)
-    assert [_asgi_post(body, headers)[0] for _ in range(3)] == [200, 200, 429]
+    assert [_asgi_request(body, headers)[0] for _ in range(3)] == [200, 200, 429]
 
 
 def test_model_info_is_rate_limited_by_the_middleware(monkeypatch):
@@ -1267,6 +1274,133 @@ def test_the_route_dependency_repeats_the_key_check(monkeypatch):
     for path in ("/predict", "/model/info"):
         route = next(r for r in app.routes if getattr(r, "path", None) == path)
         assert [d.dependency for d in route.dependencies] == [app_main.verify_api_key]
+
+
+# ============================================================
+# Observability: request IDs, request log, /metrics
+# ============================================================
+
+
+@pytest.fixture
+def fresh_metrics(monkeypatch):
+    monkeypatch.setattr(app_main, "metrics", app_main.Metrics())
+    return app_main.metrics
+
+
+@pytest.mark.parametrize(
+    "incoming, kept",
+    [
+        (None, False),
+        (b"abc-123.X_y", True),
+        (b"0f" * 64, True),  # 128 characters
+        (b"0f" * 64 + b"0", False),  # 129
+        (b"", False),
+        (b"two words", False),
+        (b"id-\xc3\xa9", False),  # not ASCII
+        (b'id"}{', False),
+    ],
+)
+def test_request_id_is_kept_if_sane_or_generated(incoming, kept):
+    headers = [("X-Request-ID", incoming)] if incoming is not None else []
+    status, response_headers, _, _ = _asgi_request(b"", headers, path="/healthz", method="GET")
+    request_id = response_headers[b"x-request-id"]
+    assert status == 200
+    if kept:
+        assert request_id == incoming
+    else:
+        assert re.fullmatch(rb"[0-9a-f]{32}", request_id)  # uuid4().hex
+
+
+def test_request_id_is_on_refusals_and_readable_by_browsers(monkeypatch):
+    monkeypatch.setenv("API_KEY", "test-secret")
+    origin = app_main.ALLOWED_ORIGINS[0]
+    resp = client.post("/predict", files=_png_upload(), headers={"Origin": origin})
+    assert resp.status_code == 401 and resp.headers["x-request-id"]
+    assert "x-request-id" in resp.headers["access-control-expose-headers"].lower()
+
+
+def test_one_structured_log_line_per_request(monkeypatch, caplog):
+    monkeypatch.setenv("API_KEY", "test-secret")
+    with caplog.at_level("INFO", logger="cv-inference.requests"):
+        client.get("/healthz", headers={"X-Request-ID": "req-1"})
+        client.post("/predict", files=_png_upload(), headers={"X-Request-ID": "req-2"})
+    lines = [
+        json.loads(r.getMessage()) for r in caplog.records if r.name == "cv-inference.requests"
+    ]
+    assert [
+        (line["request_id"], line["method"], line["route"], line["status"]) for line in lines
+    ] == [
+        ("req-1", "GET", "/healthz", 200),
+        ("req-2", "POST", "/predict", 401),
+    ]
+    assert all(line["duration_ms"] >= 0 for line in lines)
+
+
+def test_an_unhandled_error_is_logged_and_its_500_carries_the_request_id(monkeypatch, caplog):
+    def broken(**kwargs):
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(app_main, "HealthResponse", broken)
+    with caplog.at_level("INFO", logger="cv-inference.requests"):
+        resp = TestClient(app, raise_server_exceptions=False).get(
+            "/healthz", headers={"X-Request-ID": "req-err"}
+        )
+    assert resp.status_code == 500 and resp.headers["x-request-id"] == "req-err"
+    (line,) = [
+        json.loads(r.getMessage()) for r in caplog.records if r.name == "cv-inference.requests"
+    ]
+    assert (line["request_id"], line["status"]) == ("req-err", 500)
+
+
+def _metric_samples(text: str) -> dict[str, float]:
+    return {
+        line.rsplit(" ", 1)[0]: float(line.rsplit(" ", 1)[1])
+        for line in text.splitlines()
+        if line and not line.startswith("#")
+    }
+
+
+def test_metrics_count_requests_by_route_method_and_status(monkeypatch, fresh_metrics):
+    monkeypatch.setenv("API_KEY", "test-secret")
+    client.get("/healthz")
+    client.get("/healthz")
+    client.post("/predict", files=_png_upload())  # 401 from the middleware: counted too
+    client.get("/no/such/path")
+    client.request("BREW", "/healthz")
+    resp = client.get("/metrics")  # no key needed, like the probes
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/plain; version=0.0.4")
+    samples = _metric_samples(resp.text)
+    assert samples['http_requests_total{route="/healthz",method="GET",status="200"}'] == 2
+    assert samples['http_requests_total{route="/predict",method="POST",status="401"}'] == 1
+    # Unknown paths and methods share one label value each, so labels stay bounded.
+    assert samples['http_requests_total{route="unmatched",method="GET",status="404"}'] == 1
+    assert samples['http_requests_total{route="/healthz",method="OTHER",status="405"}'] == 1
+    assert samples['http_request_duration_seconds_count{route="/healthz"}'] == 3
+    assert samples['http_request_duration_seconds_bucket{route="/healthz",le="+Inf"}'] == 3
+    assert "# TYPE http_request_duration_seconds histogram" in resp.text
+
+
+def test_metrics_histogram_buckets_are_cumulative():
+    m = app_main.Metrics()
+    for seconds in (0.01, 0.3, 0.3, 100.0):  # 0.01 is in le="0.01": bounds are inclusive
+        m.observe("/predict", "POST", 200, seconds)
+    samples = _metric_samples(m.render())
+
+    def bucket(le):
+        return samples[f'http_request_duration_seconds_bucket{{route="/predict",le="{le}"}}']
+
+    assert [bucket(le) for le in ("0.01", "0.25", "0.5", "60.0", "+Inf")] == [1, 1, 3, 3, 4]
+    assert samples['http_request_duration_seconds_sum{route="/predict"}'] == pytest.approx(100.61)
+    assert samples['http_request_duration_seconds_count{route="/predict"}'] == 4
+    assert samples['http_requests_total{route="/predict",method="POST",status="200"}'] == 4
+
+
+def test_metrics_follow_routes_behind_a_root_path(fresh_metrics):
+    prefixed = TestClient(app, root_path="/api")
+    assert prefixed.get("/api/healthz").status_code == 200
+    samples = _metric_samples(prefixed.get("/api/metrics").text)
+    assert samples['http_requests_total{route="/healthz",method="GET",status="200"}'] == 1
 
 
 # ============================================================
