@@ -166,6 +166,22 @@ app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 
+def route_path(scope: Scope) -> str:
+    """The path the router matches: scope["path"] without the root_path prefix.
+
+    uvicorn --root-path /api puts "/api/predict" in scope["path"] and "/api" in
+    scope["root_path"], and Starlette's router strips the prefix before matching. This does the
+    same (Starlette's own helper is private, so it is not imported)."""
+    path: str = scope["path"]
+    root_path: str = scope.get("root_path", "")
+    if root_path and path.startswith(root_path):
+        if path == root_path:
+            return ""
+        if path[len(root_path)] == "/":
+            return path[len(root_path) :]
+    return path
+
+
 class UploadLimit:
     """Refuses a POST /predict before its body is read: 411 without a
     Content-Length (a chunked upload has none), 413 above MAX_UPLOAD_BYTES.
@@ -176,7 +192,11 @@ class UploadLimit:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and scope["method"] == "POST" and scope["path"] == "/predict":
+        if (
+            scope["type"] == "http"
+            and scope["method"] == "POST"
+            and route_path(scope) == "/predict"
+        ):
             length = dict(scope["headers"]).get(b"content-length")
             if length is None:
                 status, detail = 411, "Content-Length is required"

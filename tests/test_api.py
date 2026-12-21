@@ -1085,6 +1085,43 @@ def test_upload_limit_answers_carry_cors_headers(monkeypatch, dummy_model):
     assert resp.status_code == 413 and resp.headers["access-control-allow-origin"] == origin
 
 
+# uvicorn --root-path /api puts "/api/predict" in scope["path"] and "/api" in scope["root_path"];
+# TestClient(root_path=...) builds the same scope, and the router still matches /predict.
+@pytest.mark.parametrize("root_path", ["/api", "/a/b"])
+def test_upload_limits_apply_behind_a_root_path(monkeypatch, dummy_model, root_path):
+    prefixed = TestClient(app, root_path=root_path)
+    assert prefixed.post(f"{root_path}/predict", files=_png_upload()).status_code == 200
+
+    monkeypatch.setattr(app_main, "MAX_UPLOAD_BYTES", 1000)
+    resp = prefixed.post(f"{root_path}/predict", files={"file": ("t.png", b"x" * 2000)})
+    assert resp.status_code == 413 and "MAX_UPLOAD_BYTES=1000" in resp.json()["detail"]
+
+    def chunks():
+        yield b"--x\r\n"
+
+    resp = prefixed.post(
+        f"{root_path}/predict",
+        content=chunks(),
+        headers={"Content-Type": "multipart/form-data; boundary=x"},
+    )
+    assert resp.status_code == 411
+
+
+@pytest.mark.parametrize(
+    "path, root_path, expected",
+    [
+        ("/predict", "", "/predict"),
+        ("/api/predict", "/api", "/predict"),
+        ("/a/b/predict", "/a/b", "/predict"),
+        ("/api", "/api", ""),
+        ("/apiv2/predict", "/api", "/apiv2/predict"),  # not under the prefix: left as it is
+        ("/predict", "/api", "/predict"),
+    ],
+)
+def test_route_path_strips_the_root_path_like_the_router(path, root_path, expected):
+    assert app_main.route_path({"path": path, "root_path": root_path}) == expected
+
+
 # ============================================================
 # Docker and CI files
 # ============================================================
