@@ -78,7 +78,7 @@ What each part of the service does and why, the request path, and the limitation
 - **`/metrics` without a key**: like the probes, it is for the platform
   (here, a Prometheus scraper), and it holds only counts and timings: no
   client addresses, request IDs or payloads. It does show traffic volume and
-  error rates, so keep it off the public internet (see the limitations).
+  error rates; on a public endpoint, see the limitations below.
 - **CPU + GPU images**: `Dockerfile` (python-slim, CPU torch wheels,
   non-root) and `Dockerfile.gpu` (official PyTorch CUDA runtime base).
 - **Checkpoint formats**: `load_weights()` handles PyTorch Lightning `.ckpt`
