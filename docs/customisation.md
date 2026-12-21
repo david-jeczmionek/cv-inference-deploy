@@ -24,7 +24,11 @@
    detection, ...). Set `CLASS_NAMES` (or edit `VOC_CLASSES`) for your label
    set, and update `app/schemas.py` if the response shape changes. Probes,
    auth, rate limits and the Docker files carry over unchanged; the predict
-   tests need a dummy model with your output format.
+   tests need a dummy model with your output format. A new route that needs
+   the key takes `dependencies=[Depends(verify_api_key)]` and an entry in
+   `RATE_LIMITS` in `app/main.py`, which is how the middleware finds the
+   routes to check before the body is read; a test checks that the two
+   agree.
 
 ## Configuration
 

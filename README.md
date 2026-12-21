@@ -100,7 +100,7 @@ repo's MIT licence; see [Data sources and licences](#data-sources-and-licences).
 make test        # CPU only, no downloads
 ```
 
-126 tests. The predict tests inject a dummy model; the checkpoint, TorchScript and random-weights
+127 tests. The predict tests inject a dummy model; the checkpoint, TorchScript and random-weights
 tests build small torchvision models with random weights. Preprocessing is checked against
 hand-computed values and against torchvision's own `transforms()`. The checks made before the
 body is read are tested by calling the app as an ASGI server would and counting the body chunks

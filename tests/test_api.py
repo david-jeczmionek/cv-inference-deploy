@@ -1276,9 +1276,18 @@ def test_the_route_dependency_repeats_the_key_check(monkeypatch):
         asyncio.run(app_main.verify_api_key("wrong"))
     assert refused.value.status_code == 401
     assert asyncio.run(app_main.verify_api_key("test-secret")) is None
-    for path in ("/predict", "/model/info"):
-        route = next(r for r in app.routes if getattr(r, "path", None) == path)
-        assert [d.dependency for d in route.dependencies] == [app_main.verify_api_key]
+
+
+def test_every_route_that_needs_the_key_is_checked_before_the_body():
+    """RequestGate finds the model routes by method and path in RATE_LIMITS; a route with the
+    key dependency that is missing there would be checked only after its body is read."""
+    with_key = {
+        (method, route.path)
+        for route in app.routes
+        if app_main.verify_api_key in [d.dependency for d in getattr(route, "dependencies", [])]
+        for method in route.methods
+    }
+    assert with_key == set(app_main.RATE_LIMITS) == {("POST", "/predict"), ("GET", "/model/info")}
 
 
 # ============================================================
