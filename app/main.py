@@ -17,19 +17,24 @@ Design notes
   WARM_START=true: in the default lazy mode the model loads on the first
   /predict, so an instance held out of rotation until /readyz is 200 would
   never receive that request. In lazy mode /readyz is a monitoring signal.
-- API key auth that fails closed: when API_KEY is set, X-API-Key must
-  match; when it is unset, the model routes answer 503 unless
+- Checks before the body is read: FastAPI parses a multipart upload (and
+  spools it to disk) before it resolves a route's dependencies, so the
+  RequestGate middleware answers the model routes from the headers first.
+  API key auth fails closed: when API_KEY is set, X-API-Key must match
+  (401); when it is unset, the model routes answer 503 unless
   AUTH_DISABLED=true (local development, logged as a warning at startup).
-- Upload size: a POST /predict without Content-Length (411) or with more
-  than MAX_UPLOAD_BYTES (413) is refused by a middleware before the body is
-  read; the multipart parser would otherwise spool any upload to disk first.
+  Then a POST /predict without Content-Length (411) or with more than
+  MAX_UPLOAD_BYTES (413) is refused, and then the per-client-IP rate limit
+  (429). The route dependency repeats the key check.
 - CORS allowlist from ALLOWED_ORIGINS; defaults to localhost dev ports, not
   "*".
 """
 
 import logging
+import math
 import os
 import secrets
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
@@ -38,8 +43,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader
 from limits import parse_many
 from PIL import Image, ImageOps, UnidentifiedImageError
-from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.errors import RateLimitExceeded
+from slowapi import Limiter
 from slowapi.util import get_remote_address
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -86,8 +90,12 @@ def _unavailable_detail() -> str:
 
 PREDICT_RATE_LIMIT = env_str("PREDICT_RATE_LIMIT", "10/minute")
 INFO_RATE_LIMIT = env_str("INFO_RATE_LIMIT", "60/minute")
-for _value in (PREDICT_RATE_LIMIT, INFO_RATE_LIMIT):
-    parse_many(_value)  # malformed limit strings fail at startup, not per request
+# The routes RequestGate (below) checks before the body is read, with their per-client-IP rate
+# limits. Parsed here, so a malformed limit string stops startup instead of failing per request.
+RATE_LIMITS = {
+    ("POST", "/predict"): parse_many(PREDICT_RATE_LIMIT),
+    ("GET", "/model/info"): parse_many(INFO_RATE_LIMIT),
+}
 
 # Decoding is bounded separately from inference: MAX_IMAGE_SIDE only applies
 # after the full-resolution image is in memory (about 3 bytes per pixel).
@@ -98,8 +106,10 @@ MAX_IMAGE_PIXELS = env_int("MAX_IMAGE_PIXELS", 50_000_000)
 Image.MAX_IMAGE_PIXELS = None
 # Request body limit for /predict, checked from Content-Length before the body is read.
 MAX_UPLOAD_BYTES = env_int("MAX_UPLOAD_BYTES", 50_000_000)
-env_bool("AUTH_DISABLED")  # read per request (verify_api_key); parsed here so a typo stops startup
+env_bool("AUTH_DISABLED")  # read per request (auth_failure); parsed here so a typo stops startup
 
+# slowapi's Limiter keeps the request counts (in process memory, fixed windows); RequestGate
+# checks them.
 limiter = Limiter(key_func=get_remote_address)
 
 # ============================================================
@@ -109,25 +119,33 @@ limiter = Limiter(key_func=get_remote_address)
 _api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 
-async def verify_api_key(api_key: str | None = Depends(_api_key_header)) -> None:
-    """Enforce X-API-Key when API_KEY is configured. Without a key, refuse
-    the request (503: the server is not configured) unless AUTH_DISABLED is
-    true, so a deployment that lost its secret does not serve unauthenticated.
+def auth_failure(api_key: str | None) -> tuple[int, str] | None:
+    """(status, detail) if a request with this X-API-Key value must be refused, else None.
 
-    Reading the env vars per-request (rather than at import time) keeps the
-    dependency testable and lets the key be rotated without code changes.
-    The comparison is constant-time so response timing does not reveal how
-    much of a guessed key was right.
+    With API_KEY set, the header must match it. Without API_KEY the answer is 503 (the server is
+    not configured) unless AUTH_DISABLED is true, so a deployment that lost its secret does not
+    serve unauthenticated. The env vars are read per request, which keeps the check testable.
+    The comparison is constant-time so response timing does not reveal how much of a guessed
+    key was right.
     """
     configured = os.environ.get("API_KEY", "")
     if not configured:
         if env_bool("AUTH_DISABLED"):
-            return  # local development: auth switched off explicitly
-        raise HTTPException(
-            503, "Authentication is not configured: set API_KEY, or AUTH_DISABLED=true locally"
-        )
+            return None  # local development: auth switched off explicitly
+        return 503, "Authentication is not configured: set API_KEY, or AUTH_DISABLED=true locally"
     if not secrets.compare_digest((api_key or "").encode(), configured.encode()):
-        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+        return 401, "Invalid or missing API key"
+    return None
+
+
+async def verify_api_key(api_key: str | None = Depends(_api_key_header)) -> None:
+    """The model routes' dependency: the same check as RequestGate, which has already refused
+    the request before its body was read. This one runs after FastAPI has parsed the body; it
+    stays as a second line in case the middleware is removed, and it puts the X-API-Key scheme
+    in the OpenAPI schema."""
+    failure = auth_failure(api_key)
+    if failure:
+        raise HTTPException(*failure)
 
 
 # ============================================================
@@ -162,9 +180,6 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
-
 
 def route_path(scope: Scope) -> str:
     """The path the router matches: scope["path"] without the root_path prefix.
@@ -182,38 +197,74 @@ def route_path(scope: Scope) -> str:
     return path
 
 
-class UploadLimit:
-    """Refuses a POST /predict before its body is read: 411 without a
-    Content-Length (a chunked upload has none), 413 above MAX_UPLOAD_BYTES.
-    The ASGI server delivers at most Content-Length bytes of body, so the
-    header bounds what the multipart parser can spool to disk."""
+def _header(scope: Scope, name: bytes) -> bytes | None:
+    """First value of a request header; ASGI servers lower-case the names."""
+    return next((value for key, value in scope["headers"] if key == name), None)
+
+
+def _upload_size_failure(length: bytes | None) -> tuple[int, str] | None:
+    if length is None:
+        return 411, "Content-Length is required"
+    if not length.isdigit():
+        return 400, "Invalid Content-Length"
+    if int(length) > MAX_UPLOAD_BYTES:
+        return 413, f"Upload is larger than MAX_UPLOAD_BYTES={MAX_UPLOAD_BYTES}"
+    return None
+
+
+def _rate_limit_failure(scope: Scope, route: tuple[str, str]) -> tuple[int, str, dict] | None:
+    """Counts the request against its client IP's limits; (429, detail, headers) once over."""
+    client = get_remote_address(Request(scope))
+    for item in RATE_LIMITS[route]:
+        if not limiter.limiter.hit(item, client, *route):
+            reset_at = limiter.limiter.get_window_stats(item, client, *route).reset_time
+            retry_after = max(1, math.ceil(reset_at - time.time()))
+            return 429, f"Rate limit exceeded: {item}", {"Retry-After": str(retry_after)}
+    return None
+
+
+class RequestGate:
+    """Answers POST /predict and GET /model/info from the request line and headers alone,
+    before any of the body is read. FastAPI parses a multipart form (and spools the upload to
+    a temporary file) before it resolves the route's dependencies, so checks made there would
+    come after the upload. In order:
+
+    1. API key (auth_failure): 503 when auth is not configured, 401 for a missing or wrong key.
+    2. POST /predict only: 411 without a Content-Length (a chunked upload has none), 400 for a
+       malformed one, 413 above MAX_UPLOAD_BYTES. The ASGI server delivers at most
+       Content-Length bytes of body, so the header bounds what the multipart parser can spool.
+    3. Rate limit per client IP: 429 with Retry-After. Requests refused by 1 or 2 are not
+       counted; every other request is, whatever its outcome.
+    """
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if (
-            scope["type"] == "http"
-            and scope["method"] == "POST"
-            and route_path(scope) == "/predict"
-        ):
-            length = dict(scope["headers"]).get(b"content-length")
-            if length is None:
-                status, detail = 411, "Content-Length is required"
-            elif not length.isdigit():
-                status, detail = 400, "Invalid Content-Length"
-            elif int(length) > MAX_UPLOAD_BYTES:
-                status, detail = 413, f"Upload is larger than MAX_UPLOAD_BYTES={MAX_UPLOAD_BYTES}"
-            else:
-                status = 0
-            if status:
-                await JSONResponse({"detail": detail}, status_code=status)(scope, receive, send)
-                return
+        refusal = _refusal(scope) if scope["type"] == "http" else None
+        if refusal:
+            status, detail, headers = refusal
+            response = JSONResponse({"detail": detail}, status_code=status, headers=headers)
+            await response(scope, receive, send)
+            return
         await self.app(scope, receive, send)
 
 
-# Added before CORS, so CORS wraps it and its 411/413 answers carry the CORS headers.
-app.add_middleware(UploadLimit)
+def _refusal(scope: Scope) -> tuple[int, str, dict | None] | None:
+    route = (scope["method"], route_path(scope))
+    if route not in RATE_LIMITS:
+        return None  # not a model route: the probes and the docs need no key
+    api_key = _header(scope, b"x-api-key")
+    failure = auth_failure(api_key.decode("latin-1") if api_key is not None else None)
+    if not failure and route == ("POST", "/predict"):
+        failure = _upload_size_failure(_header(scope, b"content-length"))
+    if failure:
+        return *failure, None
+    return _rate_limit_failure(scope, route)
+
+
+# Added before CORS, so CORS wraps it and its answers carry the CORS headers.
+app.add_middleware(RequestGate)
 
 # CORS: explicit allowlist from the environment. Defaults cover local
 # development only; set ALLOWED_ORIGINS (comma-separated) in production.
@@ -278,13 +329,12 @@ async def readyz():
     dependencies=[Depends(verify_api_key)],
     responses={
         401: {"model": ErrorResponse},
-        429: {"description": "Rate limit exceeded"},
+        429: {"model": ErrorResponse},
         503: {"model": ErrorResponse},
     },
     tags=["model"],
 )
-@limiter.limit(INFO_RATE_LIMIT)
-def get_model_info(request: Request):
+def get_model_info():
     # No docstring: it would change the OpenAPI description of this route.
     if not TORCH_AVAILABLE:
         raise HTTPException(503, _unavailable_detail())
@@ -328,15 +378,13 @@ def _segment(image: Image.Image, include_mask: bool) -> dict:
         411: {"model": ErrorResponse},
         413: {"model": ErrorResponse},
         415: {"model": ErrorResponse},
-        429: {"description": "Rate limit exceeded"},
+        429: {"model": ErrorResponse},
         500: {"model": ErrorResponse},
         503: {"model": ErrorResponse},
     },
     tags=["model"],
 )
-@limiter.limit(PREDICT_RATE_LIMIT)
 def predict(
-    request: Request,
     file: UploadFile = File(..., description="Image file (PNG/JPEG/WebP...)"),
     include_mask: bool = Query(False, description="Include the per-pixel class mask as base64 PNG"),
 ):

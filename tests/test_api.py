@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from limits import parse_many
 
 from app import main as app_main
 from app.config import env_bool, env_int, env_list, env_str
@@ -368,8 +369,6 @@ def test_readyz_200_after_model_loaded(dummy_model):
 
 
 def test_predict_rate_limited(dummy_model):
-    from limits import parse_many
-
     allowed = parse_many(app_main.PREDICT_RATE_LIMIT)[0].amount
     codes = [client.post("/predict", files=_png_upload()).status_code for _ in range(allowed + 1)]
     assert codes == [200] * allowed + [429]
@@ -1120,6 +1119,154 @@ def test_upload_limits_apply_behind_a_root_path(monkeypatch, dummy_model, root_p
 )
 def test_route_path_strips_the_root_path_like_the_router(path, root_path, expected):
     assert app_main.route_path({"path": path, "root_path": root_path}) == expected
+
+
+# ============================================================
+# Auth and rate limit, checked before the body is read
+# ============================================================
+
+
+def _multipart(payload: bytes) -> tuple[bytes, str]:
+    """A one-file multipart/form-data body and its Content-Type."""
+    body = (
+        b'--x\r\nContent-Disposition: form-data; name="file"; filename="t.png"\r\n'
+        b"Content-Type: image/png\r\n\r\n" + payload + b"\r\n--x--\r\n"
+    )
+    return body, "multipart/form-data; boundary=x"
+
+
+def _asgi_post(body: bytes, headers=(), path="/predict", root_path="", client="203.0.113.7"):
+    """POST to the app as an ASGI server would, handing it the body in 64 KiB chunks.
+
+    Returns (status, response headers, response body, body chunks the app received).
+    """
+    import asyncio
+
+    chunks = [body[i : i + 65536] for i in range(0, len(body), 65536)]
+    received = 0
+    messages = []
+
+    async def receive():
+        nonlocal received
+        if received < len(chunks):
+            received += 1
+            return {
+                "type": "http.request",
+                "body": chunks[received - 1],
+                "more_body": received < len(chunks),
+            }
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        messages.append(message)
+
+    raw_headers = [(b"content-length", str(len(body)).encode())]
+    raw_headers += [(k.lower().encode(), v.encode()) for k, v in headers]
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": root_path + path,
+        "raw_path": (root_path + path).encode(),
+        "root_path": root_path,
+        "query_string": b"",
+        "headers": raw_headers,
+        "client": (client, 50000),
+        "server": ("testserver", 80),
+    }
+    asyncio.run(app(scope, receive, send))
+    start = next(m for m in messages if m["type"] == "http.response.start")
+    body_out = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+    return start["status"], dict(start["headers"]), body_out, received
+
+
+@pytest.mark.parametrize("root_path", ["", "/api"])
+@pytest.mark.parametrize("key", [None, "wrong"])
+def test_unauthenticated_upload_is_refused_before_the_body_is_read(
+    monkeypatch, dummy_model, root_path, key
+):
+    monkeypatch.setenv("API_KEY", "test-secret")
+    body, content_type = _multipart(b"x" * 5_000_000)  # 5 MB, under MAX_UPLOAD_BYTES
+    headers = [("Content-Type", content_type)] + ([("X-API-Key", key)] if key else [])
+    status, _, out, received = _asgi_post(body, headers, root_path=root_path)
+    assert status == 401 and json.loads(out)["detail"] == "Invalid or missing API key"
+    assert received == 0  # the app answered from the headers
+
+    # The same request with the key is read in full (and is not an image).
+    headers = [("Content-Type", content_type), ("X-API-Key", "test-secret")]
+    status, _, _, received = _asgi_post(body, headers, root_path=root_path)
+    assert status == 400 and received == -(-len(body) // 65536)
+
+
+def test_unconfigured_auth_refuses_uploads_before_the_body_is_read(monkeypatch, dummy_model):
+    monkeypatch.delenv("AUTH_DISABLED")
+    body, content_type = _multipart(_make_test_image())
+    status, _, out, received = _asgi_post(body, [("Content-Type", content_type)])
+    assert status == 503 and "API_KEY" in json.loads(out)["detail"] and received == 0
+
+
+def test_auth_is_checked_before_the_upload_size(monkeypatch, dummy_model):
+    """Without the key, an oversized upload gets 401, not a 413 that names the limit."""
+    monkeypatch.setenv("API_KEY", "test-secret")
+    monkeypatch.setattr(app_main, "MAX_UPLOAD_BYTES", 1000)
+    body, content_type = _multipart(b"x" * 2000)
+    status, _, _, received = _asgi_post(body, [("Content-Type", content_type)])
+    assert status == 401 and received == 0
+
+
+def test_rate_limit_is_checked_before_the_body_is_read(dummy_model):
+    limit = app_main.RATE_LIMITS[("POST", "/predict")][0]
+    allowed = limit.amount
+    body, content_type = _multipart(_make_test_image())
+    headers = [("Content-Type", content_type)]
+    for _ in range(allowed):
+        status, _, _, received = _asgi_post(body, headers)
+        assert status == 200 and received == 1
+    status, response_headers, out, received = _asgi_post(body, headers)
+    assert status == 429 and received == 0
+    assert json.loads(out)["detail"] == f"Rate limit exceeded: {limit}"  # "10 per 1 minute"
+    assert int(response_headers[b"retry-after"]) >= 1
+    # The limit is per client IP: another client is still served.
+    assert _asgi_post(body, headers, client="203.0.113.8")[0] == 200
+
+
+def test_requests_refused_before_the_limit_are_not_counted(monkeypatch, dummy_model):
+    monkeypatch.setitem(app_main.RATE_LIMITS, ("POST", "/predict"), parse_many("2/minute"))
+    monkeypatch.setenv("API_KEY", "test-secret")
+    body, content_type = _multipart(_make_test_image())
+    for _ in range(5):  # wrong key: 401, not counted
+        assert _asgi_post(body, [("Content-Type", content_type)])[0] == 401
+    monkeypatch.setattr(app_main, "MAX_UPLOAD_BYTES", 10)
+    headers = [("Content-Type", content_type), ("X-API-Key", "test-secret")]
+    for _ in range(5):  # too large: 413, not counted
+        assert _asgi_post(body, headers)[0] == 413
+    monkeypatch.setattr(app_main, "MAX_UPLOAD_BYTES", 1_000_000)
+    assert [_asgi_post(body, headers)[0] for _ in range(3)] == [200, 200, 429]
+
+
+def test_model_info_is_rate_limited_by_the_middleware(monkeypatch):
+    monkeypatch.setitem(app_main.RATE_LIMITS, ("GET", "/model/info"), parse_many("2/minute"))
+    codes = [client.get("/model/info").status_code for _ in range(3)]
+    assert codes[2] == 429 and 429 not in codes[:2]
+    assert "retry-after" in client.get("/model/info").headers
+
+
+def test_the_route_dependency_repeats_the_key_check(monkeypatch):
+    """Defence in depth: the routes refuse a bad key even if the middleware is not in front."""
+    import asyncio
+
+    from fastapi import HTTPException
+
+    monkeypatch.setenv("API_KEY", "test-secret")
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(app_main.verify_api_key("wrong"))
+    assert refused.value.status_code == 401
+    assert asyncio.run(app_main.verify_api_key("test-secret")) is None
+    for path in ("/predict", "/model/info"):
+        route = next(r for r in app.routes if getattr(r, "path", None) == path)
+        assert [d.dependency for d in route.dependencies] == [app_main.verify_api_key]
 
 
 # ============================================================

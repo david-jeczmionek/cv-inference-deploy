@@ -5,8 +5,9 @@
 A FastAPI and Docker service for a PyTorch segmentation model, with the measurements to size it.
 
 - **Serves** torchvision's `deeplabv3_resnet50` (or any torchvision segmentation model, or your
-  own checkpoint) behind API-key auth that fails closed, upload limits checked before the body is
-  parsed, per-IP rate limits, a CORS allowlist and separate liveness and readiness probes.
+  own checkpoint) behind API-key auth that fails closed, an upload-size limit and per-IP rate
+  limits, all three checked from the headers before the body is read, a CORS allowlist and
+  separate liveness and readiness probes.
 - **Measured** on an Apple M3 Pro (torch 2.14.1): the median call at the default 1024 px side
   takes 2561 ms on the CPU and 734 ms on MPS, with a 2432 MB peak RSS on the CPU; at 512 px,
   880 ms and 151 ms ([docs/performance.md](docs/performance.md), [results/latency.json](results/latency.json)).
@@ -32,7 +33,7 @@ bottom is what happened without that lock. Setup, tables and a second run:
                         |                 Container                    |
                         |                                              |
   client --POST /predict-->  FastAPI (app/main.py)                     |
-    |       X-API-Key    |    |  CORS - auth - rate limit              |
+    |       X-API-Key    |    |  CORS - auth - size - rate limit       |
     |                    |    v                                        |
     |                    |  app/model.py                               |
     |                    |    lazy singleton --> torch model (eval)    |
@@ -48,24 +49,26 @@ bottom is what happened without that lock. Setup, tables and a second run:
                         +----------------------------------------------+
 ```
 
-Top: the `/predict` path; auth runs before the rate limit and the model loads
-on first use. Bottom: the two probes and what each reports. Each point below is explained in
+Top: the `/predict` path; the key, the upload size and the rate limit are checked from the
+headers before the body is read, and the model loads on first use. Bottom: the two probes and what each reports. Each point below is explained in
 [docs/design.md](docs/design.md).
 
 - **Probes**: `/healthz` is 200 while the process is up; `/readyz` is 503 until the model is in
   memory. The model loads on the first request, or in the background at startup with
   `WARM_START=true`, so the port opens at once either way.
-- **Auth**: `X-API-Key` against `API_KEY` (constant-time). Without a key the model routes answer
-  503 unless `AUTH_DISABLED=true`, which is for local development.
+- **Auth**: `X-API-Key` against `API_KEY` (constant-time), checked before the body is read and
+  again by the routes. Without a key the model routes answer 503 unless `AUTH_DISABLED=true`,
+  which is for local development.
 - **Upload bounds**: bodies over `MAX_UPLOAD_BYTES` (50 MB) get 413 and bodies without
-  `Content-Length` get 411 before the multipart parser runs; images over `MAX_IMAGE_PIXELS` get
-  413 from the header, before decoding.
+  `Content-Length` get 411 before the body is read; images over `MAX_IMAGE_PIXELS` get 413 from
+  the image header, before decoding.
 - **Bounded inference**: at most `MAX_CONCURRENT_INFERENCES` uploads are decoded and run at a
   time (one forward pass at a time on MPS); a request waiting for a slot holds only its spooled
   upload and the image header. A 503 with `Retry-After` when the wait runs out, and
   `MAX_IMAGE_SIDE` to cap the inference size.
-- **Rate limits and CORS**: per-IP limits on `/predict` and `/model/info` (slowapi), and an
-  `ALLOWED_ORIGINS` allowlist that defaults to localhost ports, not `*`.
+- **Rate limits and CORS**: per-IP limits on `/predict` and `/model/info`, checked before the
+  body is read (429 with `Retry-After`; slowapi keeps the counts), and an `ALLOWED_ORIGINS`
+  allowlist that defaults to localhost ports, not `*`.
 - **Your model**: `MODEL_NAME` picks any torchvision segmentation factory and `WEIGHTS_PATH`
   loads a `.ckpt` (Lightning), `.pth` or `.pt` checkpoint, auxiliary heads dropped.
   `TORCHSCRIPT=true` serves it scripted and frozen on the CPU.

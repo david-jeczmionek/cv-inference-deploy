@@ -28,17 +28,31 @@ What each part of the service does and why, the request path, and the limitation
   503s. A malformed setting (e.g. `MAX_IMAGE_SIDE=abc`, an unknown
   `MODEL_NAME`, a missing `WEIGHTS_PATH`, `WARM_START=maybe`) stops startup
   with an error instead.
+- **Checks before the body is read**: FastAPI parses a multipart upload
+  (spooling it to a temporary file) before it resolves a route's
+  dependencies, so a check made there comes after the whole upload. The
+  `RequestGate` middleware in `app/main.py` therefore answers `POST /predict`
+  and `GET /model/info` from the request headers first, in this order: the
+  API key, then (for `/predict`) the upload size, then the rate limit. The
+  tests feed the app a 5 MB body and check that a request without the key
+  gets 401 without the app reading any of it. The checks also apply behind a
+  `--root-path` prefix: the middleware strips it the way the router does.
 - **API-key auth that fails closed**: `X-API-Key` header, checked against
-  the `API_KEY` env var (constant-time comparison). With `API_KEY` unset,
-  `/predict` and `/model/info` answer 503 unless `AUTH_DISABLED=true`, which
-  is for local development and logs a warning at startup. A set `API_KEY` is
-  always enforced.
-- **Rate limiting**: slowapi; by default `/predict` 10/minute and
-  `/model/info` 60/minute per client IP. The limits apply after the API-key
-  check, so requests rejected with 401 are not counted (see the limitations below).
+  the `API_KEY` env var (constant-time comparison), 401 when missing or
+  wrong. With `API_KEY` unset, `/predict` and `/model/info` answer 503
+  unless `AUTH_DISABLED=true`, which is for local development and logs a
+  warning at startup. A set `API_KEY` is always enforced. The routes'
+  dependency repeats the check after the body is parsed, in case the
+  middleware is ever taken out.
+- **Rate limiting**: by default `/predict` 10/minute and `/model/info`
+  60/minute per client IP, fixed windows, counted in slowapi's limiter. Over
+  the limit the answer is 429 with `Retry-After`, before the body is read.
+  Requests refused at the key check (401, 503) or the `Content-Length` check
+  (400, 411, 413) are not counted; every other request to the two routes is,
+  whatever its outcome (see the limitations below).
 - **Upload bounds**: a `POST /predict` with a `Content-Length` above
   `MAX_UPLOAD_BYTES` (50 MB) gets 413 and one without `Content-Length`
-  (chunked) gets 411, from a middleware, before the multipart body is read.
+  (chunked) gets 411, before the body is read.
   Images with more than `MAX_IMAGE_PIXELS` pixels are rejected with 413 from
   the image header, before decoding. The pixels are decoded only once the
   request holds an inference slot, and freed before the slot is released, so
@@ -61,7 +75,8 @@ What each part of the service does and why, the request path, and the limitation
 
 ## Request path
 
-Requests flow through CORS, API-key auth and the rate limiter into
+Requests flow through CORS and the header checks (API key, upload size,
+rate limit); only then is the upload read and parsed, and the route calls
 `app/model.py`. The model is a thread-safe lazy singleton; the input image is
 converted to RGB, scaled down to `MAX_IMAGE_SIDE` and normalised with the
 ImageNet mean and standard deviation. The class map is the argmax of the
@@ -123,10 +138,13 @@ to exactly 1.
   throttle key guessing. Treat these limits as best-effort and enforce hard
   limits at the load balancer, WAF or API gateway.
 - The upload limit relies on `Content-Length`: uvicorn delivers no more body
-  than the header announces, and uploads without it are refused. Bodies
-  under `MAX_UPLOAD_BYTES` are still received and parsed (spooled to a
-  temporary file) before the API-key check, so unauthenticated requests up
-  to that size are spooled too; cap the request size at the proxy as well.
+  than the header announces, and uploads without it are refused. Decided
+  before the body is read: the API key, the declared size and the rate
+  limit. A request that passes all three is read in full (spooled to a
+  temporary file) before anything else is checked, such as whether it is an
+  image, so each client IP with the key can upload up to its rate limit times
+  `MAX_UPLOAD_BYTES` per window (10 x 50 MB a minute by default). Cap the
+  request size at the proxy as well.
 - Each inference slot holds one decoded upload and the activations of one
   forward pass. Pillow stores a decoded RGB image at 4 bytes per pixel, so an
   upload at the default `MAX_IMAGE_PIXELS` (50 million) takes about 200 MB
