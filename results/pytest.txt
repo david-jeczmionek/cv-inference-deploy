@@ -1,4 +1,4 @@
-Python 3.11.13
+Python 3.11.8
 fastapi           0.168.0
 httpx2            2.18.1
 numpy             2.4.6
@@ -7,21 +7,21 @@ pydantic          2.14.4
 pytest            9.2.0
 python-multipart  0.0.34
 slowapi           0.1.10
-starlette         1.10.0
+starlette         1.11.2
 torch             2.15.0
 torchvision       0.29.2
 uvicorn           0.56.0
 REQUIRE_MODEL_STACK=1 python -m pytest
 ============================= test session starts ==============================
-platform darwin -- Python 3.11.13, pytest-9.2.0, pluggy-1.7.0
+platform darwin -- Python 3.11.8, pytest-9.2.0, pluggy-1.7.0
 rootdir: cv-inference-deploy
 configfile: pytest.ini
 testpaths: tests
 plugins: anyio-4.16.0
-collected 94 items
+collected 127 items
 
-tests/test_api.py ...................................................... [ 57%]
-.................................                                        [ 92%]
+tests/test_api.py ...................................................... [ 42%]
+..................................................................       [ 94%]
 tests/test_benchmark.py .......                                          [100%]
 
-============================= 94 passed in 29.35s ==============================
+============================= 127 passed in 30.82s =============================

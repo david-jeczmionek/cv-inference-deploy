@@ -112,10 +112,9 @@ CI has two jobs: lint and the tests on Python 3.11 with the exact pins, and a bu
 image that smoke-tests `/healthz` and `/predict` with random weights on a non-default `$PORT`
 (`scripts/smoke_test.sh`).
 
-[results/pytest.txt](results/pytest.txt) is a full run of the suite as it stood at 94 tests, in a
-fresh Python 3.11 venv with the exact pins of `requirements-dev.txt` (torch 2.15.0); the tests
-added since are not in it. `make test-log` reruns the suite and rewrites it, with the clone's
-path shortened to the repository name.
+[results/pytest.txt](results/pytest.txt) is a full run of all 127 tests in a fresh Python 3.11
+venv with the exact pins of `requirements-dev.txt` (torch 2.15.0). `make test-log` reruns the
+suite and rewrites it, with the clone's path shortened to the repository name.
 
 ## Quick start
 
